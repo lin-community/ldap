@@ -14,7 +14,7 @@
 
 ```toml
 [dependencies]
-"lin-community/ldap" = "0.1.0"
+"lin-community/ldap" = "0.1.2"
 ```
 
 需要 Lin `>=0.22.0`。
@@ -40,6 +40,15 @@ let wire = try EncodeMessage(LdapMessage{
 - 提供 `EscapeFilterValue`（RFC 4515）与 `EscapeDnValue`（RFC 4514）防止过滤器与 DN 注入。
 - `BuildSaslPlainCreds`、`EncodeMessage`、`BindSimple`、`BindSaslPlain` 均通过 `defer ZeroizeBytes(...)` 及时清零口令缓冲。
 - 网络传输客户端（`client.lin`）使用 `@file:When(BuildTarget.HAS_NET)` 隔离，Sans-IO 编解码核可跨 `native`、`x86_64-linux`、`wasm32-wasi`、`js-none` 编译。
+
+## 性能基准
+
+在 Apple Silicon (`aarch64-macos`) 上使用 `Lin 0.22.0-rc.1`（`lin bench . --samples 5 --time 200ms`）实测结果：
+
+| 基准项 | `0.1.1` | `0.1.2` | 加速比 | 内存 / 分配（`0.1.2`） |
+|---|---|---|---|---|
+| `BenchLdapSearchEntryRoundTrip` | `16.8 us`（`7.1 KB / 119a`） | `7.3 us` | **2.30x** | `4.0 KB / 44a`（分配次数减少 `2.7x`） |
+| `BenchParseRfc4515Filter` | `4.8 us`（`1.3 KB / 30a`） | `2.6 us` | **1.85x** | `946 B / 17a`（分配次数减少 `1.8x`） |
 
 ## 许可证
 

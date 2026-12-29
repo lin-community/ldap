@@ -403,3 +403,86 @@ fun TestConcurrentCodecAndFilterRaceSafety(t: ^testing.Test) {
 		i += 1
 	}
 }
+
+@Test
+fun TestBerLongLengthsMultiStarSubstringsAndCleanEscapes(t: ^testing.Test) {
+	// 1. Clean inputs take zero-alloc fast path in EscapeFilterValue & EscapeDnValue
+	t.Equal(EscapeFilterValue("plain_user-42"), "plain_user-42")
+	t.Equal(EscapeDnValue("plain_dn-42"), "plain_dn-42")
+	t.Equal(EscapeDnValue(""), "")
+
+	// 2. Multi-star substring filters (initial + multiple any + final, prefix-only, suffix-only)
+	let f1 = MustOk(t, ParseFilter("(cn=pre*mid1*mid2*suf)"))
+	t.Equal(MustOk(t, FormatFilter(f1)), "(cn=pre*mid1*mid2*suf)")
+	let f2 = MustOk(t, ParseFilter("(cn=*only-suffix)"))
+	t.Equal(MustOk(t, FormatFilter(f2)), "(cn=*only-suffix)")
+	let f3 = MustOk(t, ParseFilter("(cn=only-prefix*)"))
+	t.Equal(MustOk(t, FormatFilter(f3)), "(cn=only-prefix*)")
+
+	// 3. Long BER lengths (>=128 and >=256 bytes) & multi-byte messageId round-trip cleanly
+	let sb = StringBuilder.WithCapacity(320)
+	var k: I64 = 0
+	for k < 320 {
+		sb.AppendByte(b'x')
+		k += 1
+	}
+	let bigVal = sb.Build()
+	let bigMsg = LdapMessage{
+		messageId: 70000
+		op: .SearchResultEntry(LdapEntry{
+			dn: "uid=big,dc=example,dc=com"
+			attributes: [LdapAttribute.FromStrings("blob", [bigVal]), LdapAttribute.FromStrings("empty", [""])]
+		})
+	}
+	let wire = MustOk(t, EncodeMessage(bigMsg))
+	t.Assert(wire.Len() > 340)
+	let dec = MustOk(t, DecodeMessage(wire.AsSlice()))
+	t.Equal(dec.messageId, 70000)
+	match dec.op {
+		.SearchResultEntry(e) => {
+			t.Equal(e.dn, "uid=big,dc=example,dc=com")
+			t.Equal(e.attributes.Len(), 2)
+			t.Equal(e.attributes[0].values[0].Len(), 320)
+			t.Equal(e.attributes[1].values[0].Len(), 0)
+		}
+		_ => t.Fail("expected SearchResultEntry")
+	}
+
+	// 4. ExtendedResponse with responseName + responseValue & BindResponse with serverSaslCreds
+	let extResp = LdapMessage{
+		messageId: 900
+		op: .ExtendedResponse(ExtendedResponse{
+			result: LdapResult.Ok()
+			responseName: .Some(OID_START_TLS)
+			responseValue: .Some(StrToBytes("ok-payload"))
+		})
+	}
+	let decExt = MustOk(t, DecodeMessage(MustOk(t, EncodeMessage(extResp)).AsSlice()))
+	match decExt.op {
+		.ExtendedResponse(er) => {
+			t.Assert(er.result.IsSuccess())
+			t.Equal(er.responseName ?? "", OID_START_TLS)
+			match er.responseValue {
+				.Some(v) => t.Equal(ListBytesToStr(v), "ok-payload")
+				.None => t.Fail("missing ExtendedResponse value")
+			}
+		}
+		_ => t.Fail("expected ExtendedResponse")
+	}
+
+	let bindResp = LdapMessage{
+		messageId: 901
+		op: .BindResponse(BindResponse{
+			result: LdapResult.Ok()
+			serverSaslCreds: .Some(StrToBytes("srv-chal"))
+		})
+	}
+	let decBind = MustOk(t, DecodeMessage(MustOk(t, EncodeMessage(bindResp)).AsSlice()))
+	match decBind.op {
+		.BindResponse(br) => match br.serverSaslCreds {
+			.Some(c) => t.Equal(ListBytesToStr(c), "srv-chal")
+			.None => t.Fail("missing serverSaslCreds")
+		}
+		_ => t.Fail("expected BindResponse")
+	}
+}

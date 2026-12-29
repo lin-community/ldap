@@ -3,15 +3,138 @@
 import asn1
 import bytes
 
-fun AppendList(dst: List[U8], src: List[U8]) {
-	bytes.AppendList(dst, src)
+@Inline
+@NoGC
+fun BerLenSize(n: I64) -> I64 {
+	if n < 0x80 {
+		return 1
+	}
+	if n < 0x100 {
+		return 2
+	}
+	if n < 0x10000 {
+		return 3
+	}
+	if n < 0x1000000 {
+		return 4
+	}
+	if n < 0x100000000 {
+		return 5
+	}
+	9
 }
 
-fun EncodeEnum(val: I64) -> List[U8] {
-	let tmp = asn1.EncodeI64(val)
-	// Reuse integer minimal two's-complement bytes wrapped in ENUMERATED (0x0A).
-	let inner = bytes.SliceBytes(tmp, 2, tmp.Len())
-	asn1.EncodeTlv(TAG_ENUMERATED, inner.AsSlice())
+@Inline
+@NoGC
+fun BerTlvSize(contentLen: I64) -> I64 {
+	1 + BerLenSize(contentLen) + contentLen
+}
+
+@Inline
+@NoGC
+fun BerIntContentSize(v: I64) -> I64 {
+	if v >= -128 && v <= 127 {
+		return 1
+	}
+	if v >= -32768 && v <= 32767 {
+		return 2
+	}
+	if v >= -8388608 && v <= 8388607 {
+		return 3
+	}
+	if v >= -2147483648 && v <= 2147483647 {
+		return 4
+	}
+	var len: I64 = 8
+	for len > 1 {
+		let top = (v >> ((len - 1) * 8)) & 0xFF
+		let next = (v >> ((len - 2) * 8)) & 0xFF
+		if (top == 0 && (next & 0x80) == 0) || (top == 0xFF && (next & 0x80) != 0) {
+			len -= 1
+		} else {
+			break
+		}
+	}
+	len
+}
+
+@Inline
+@NoGC
+fun BerIntTlvSize(v: I64) -> I64 {
+	2 + BerIntContentSize(v)
+}
+
+@Inline
+fun AppendBerHeader(out: List[U8], tag: U8, contentLen: I64) {
+	out.Push(tag)
+	if contentLen < 0x80 {
+		out.Push(contentLen as U8)
+		return
+	}
+	if contentLen < 0x100 {
+		out.Push(0x81u8)
+		out.Push(contentLen as U8)
+		return
+	}
+	if contentLen < 0x10000 {
+		out.Push(0x82u8)
+		out.Push(((contentLen >> 8) & 0xFF) as U8)
+		out.Push((contentLen & 0xFF) as U8)
+		return
+	}
+	if contentLen < 0x1000000 {
+		out.Push(0x83u8)
+		out.Push(((contentLen >> 16) & 0xFF) as U8)
+		out.Push(((contentLen >> 8) & 0xFF) as U8)
+		out.Push((contentLen & 0xFF) as U8)
+		return
+	}
+	var tmp = Array[U8, 8].Zero()
+	var n: I64 = 0
+	var cur = contentLen
+	for cur > 0 {
+		tmp[n] = (cur & 0xFF) as U8
+		cur = cur >> 8
+		n += 1
+	}
+	out.Push((0x80 | n) as U8)
+	var i = n - 1
+	for i >= 0 {
+		out.Push(tmp[i])
+		i -= 1
+	}
+}
+
+@Inline
+fun AppendBerTlvSlice(out: List[U8], tag: U8, data: Slice[U8]) {
+	AppendBerHeader(out, tag, data.Len())
+	if data.Len() > 0 {
+		out.AppendSlice(data)
+	}
+}
+
+@Inline
+fun AppendBerOctetSlice(out: List[U8], data: Slice[U8]) {
+	AppendBerTlvSlice(out, 0x04u8, data)
+}
+
+@Inline
+fun AppendBerIntWithTag(out: List[U8], tag: U8, v: I64) {
+	let len = BerIntContentSize(v)
+	out.Push(tag)
+	out.Push(len as U8)
+	var shift = (len - 1) * 8
+	for shift >= 0 {
+		out.Push(((v >> shift) & 0xFF) as U8)
+		shift -= 8
+	}
+}
+
+@Inline
+fun AppendBerBool(out: List[U8], v: Bool) {
+	out.Push(0x01u8)
+	out.Push(0x01u8)
+	out.Push(if v { 0xFFu8 } else { 0x00u8 })
 }
 
 fun DecodeEnum(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> I64 ! LdapError {
@@ -35,19 +158,34 @@ fun DecodeEnum(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> I64 ! LdapError {
 	.Ok(val)
 }
 
+@Inline
 fun DecodeUtf8Octet(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> String ! LdapError {
-	let raw = match doc.DecodeOctetString(nodeId) {
-		.Ok(b) => b
-		.Err(e) => return .Err(LdapError.New(.InvalidTag, e.ToString()))
+	let node = match doc.Node(nodeId) {
+		.Some(n) => n
+		.None => return .Err(LdapError.New(.InvalidTag, "missing OCTET STRING node"))
 	}
-	.Ok(ListBytesToStr(raw))
+	if node.rawTag != 0x04u8 {
+		return .Err(LdapError.New(.InvalidTag, "expected OCTET STRING (0x04)"))
+	}
+	.Ok(String.FromBytes(doc.Content(nodeId)))
 }
 
+@Inline
 fun DecodeRawOctet(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> List[U8] ! LdapError {
-	match doc.DecodeOctetString(nodeId) {
-		.Ok(b) => .Ok(b)
-		.Err(e) => .Err(LdapError.New(.InvalidTag, e.ToString()))
+	let node = match doc.Node(nodeId) {
+		.Some(n) => n
+		.None => return .Err(LdapError.New(.InvalidTag, "missing OCTET STRING node"))
 	}
+	if node.rawTag != 0x04u8 {
+		return .Err(LdapError.New(.InvalidTag, "expected OCTET STRING (0x04)"))
+	}
+	let content = doc.Content(nodeId)
+	if content.Len() == 0 {
+		return .Ok([])
+	}
+	let out = List[U8].WithCapacity(content.Len())
+	out.AppendSlice(content)
+	.Ok(out)
 }
 
 fun DecodeInt(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> I64 ! LdapError {
@@ -64,258 +202,544 @@ fun DecodeBool(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> Bool ! LdapError {
 	}
 }
 
-fun EncodeLdapResultBody(res: LdapResult) -> List[U8] {
-	let body: List[U8] = []
-	AppendList(body, EncodeEnum(res.resultCode))
-	AppendList(body, asn1.EncodeOctetString(StrToBytes(res.matchedDn).AsSlice()))
-	AppendList(body, asn1.EncodeOctetString(StrToBytes(res.diagnosticMessage).AsSlice()))
-	body
+@Inline
+fun LdapResultBodySize(res: LdapResult) -> I64 {
+	BerIntTlvSize(res.resultCode) + BerTlvSize(res.matchedDn.Len()) + BerTlvSize(res.diagnosticMessage.Len())
 }
 
-fun EncodeAttribute(attr: LdapAttribute) -> List[U8] {
-	let vals: List[U8] = []
+@Inline
+fun AppendLdapResultBody(out: List[U8], res: LdapResult) {
+	AppendBerIntWithTag(out, TAG_ENUMERATED, res.resultCode)
+	AppendBerOctetSlice(out, res.matchedDn.Bytes())
+	AppendBerOctetSlice(out, res.diagnosticMessage.Bytes())
+}
+
+fun AttributeValsSize(attr: LdapAttribute) -> I64 {
+	let vals = attr.values.AsSlice()
+	var total: I64 = 0
 	var i: I64 = 0
-	for i < attr.values.Len() {
-		AppendList(vals, asn1.EncodeOctetString(attr.values[i].AsSlice()))
+	for i < vals.Len() {
+		total += BerTlvSize(vals[i].Len())
 		i += 1
 	}
-	let body: List[U8] = []
-	AppendList(body, asn1.EncodeOctetString(StrToBytes(attr.name).AsSlice()))
-	AppendList(body, asn1.EncodeSet(vals.AsSlice()))
-	asn1.EncodeSequence(body.AsSlice())
+	total
 }
 
-fun EncodeAva(attr: String, val: List[U8]) -> List[U8] {
-	let body: List[U8] = []
-	AppendList(body, asn1.EncodeOctetString(StrToBytes(attr).AsSlice()))
-	AppendList(body, asn1.EncodeOctetString(val.AsSlice()))
-	asn1.EncodeSequence(body.AsSlice())
+fun AttributeTlvSize(attr: LdapAttribute) -> I64 {
+	let valsLen = AttributeValsSize(attr)
+	let bodyLen = BerTlvSize(attr.name.Len()) + BerTlvSize(valsLen)
+	BerTlvSize(bodyLen)
 }
 
-/// Encodes an RFC 4511 `Filter` TLV reusing `asn1.EncodeTlv`.
-pub fun EncodeFilterBer(f: LdapFilter, depth: I64, maxDepth: I64) -> List[U8] ! LdapError {
+fun AppendAttribute(out: List[U8], attr: LdapAttribute) {
+	let vals = attr.values.AsSlice()
+	let valsLen = AttributeValsSize(attr)
+	let bodyLen = BerTlvSize(attr.name.Len()) + BerTlvSize(valsLen)
+	AppendBerHeader(out, 0x30u8, bodyLen)
+	AppendBerOctetSlice(out, attr.name.Bytes())
+	AppendBerHeader(out, 0x31u8, valsLen)
+	var i: I64 = 0
+	for i < vals.Len() {
+		AppendBerOctetSlice(out, vals[i].AsSlice())
+		i += 1
+	}
+}
+
+fun FilterBerSize(f: LdapFilter, depth: I64, maxDepth: I64) -> I64 ! LdapError {
 	if depth > maxDepth {
 		return .Err(LdapError.New(.LimitExceeded, "filter nesting exceeds maxFilterDepth"))
 	}
 	match f {
 		.And(items) => {
-			let body: List[U8] = []
+			let s = items.AsSlice()
+			var bodyLen: I64 = 0
 			var i: I64 = 0
-			for i < items.Len() {
-				AppendList(body, try EncodeFilterBer(items[i], depth + 1, maxDepth))
+			for i < s.Len() {
+				bodyLen += try FilterBerSize(s[i], depth + 1, maxDepth)
 				i += 1
 			}
-			.Ok(asn1.EncodeTlv(0xA0u8, body.AsSlice()))
+			.Ok(BerTlvSize(bodyLen))
 		}
 		.Or(items) => {
-			let body: List[U8] = []
+			let s = items.AsSlice()
+			var bodyLen: I64 = 0
 			var i: I64 = 0
-			for i < items.Len() {
-				AppendList(body, try EncodeFilterBer(items[i], depth + 1, maxDepth))
+			for i < s.Len() {
+				bodyLen += try FilterBerSize(s[i], depth + 1, maxDepth)
 				i += 1
 			}
-			.Ok(asn1.EncodeTlv(0xA1u8, body.AsSlice()))
+			.Ok(BerTlvSize(bodyLen))
 		}
 		.Not(items) => {
 			if items.Len() != 1 {
 				return .Err(LdapError.New(.InvalidFilter, "NOT filter must wrap one child"))
 			}
-			let inner = try EncodeFilterBer(items[0], depth + 1, maxDepth)
-			.Ok(asn1.EncodeTlv(0xA2u8, inner.AsSlice()))
+			let innerLen = try FilterBerSize(items[0], depth + 1, maxDepth)
+			.Ok(BerTlvSize(innerLen))
 		}
-		.Equality(attr, val) => {
-			let body: List[U8] = []
-			AppendList(body, asn1.EncodeOctetString(StrToBytes(attr).AsSlice()))
-			AppendList(body, asn1.EncodeOctetString(val.AsSlice()))
-			.Ok(asn1.EncodeTlv(0xA3u8, body.AsSlice()))
-		}
+		.Equality(attr, val) => .Ok(BerTlvSize(BerTlvSize(attr.Len()) + BerTlvSize(val.Len())))
 		.Substrings(sub) => {
-			let parts: List[U8] = []
+			var partsLen: I64 = 0
 			match sub.initial {
-				.Some(v) => AppendList(parts, asn1.EncodeTlv(0x80u8, v.AsSlice()))
+				.Some(v) => {
+					partsLen += BerTlvSize(v.Len())
+				}
 				.None => {}
 			}
+			let any = sub.any.AsSlice()
 			var i: I64 = 0
-			for i < sub.any.Len() {
-				AppendList(parts, asn1.EncodeTlv(0x81u8, sub.any[i].AsSlice()))
+			for i < any.Len() {
+				partsLen += BerTlvSize(any[i].Len())
 				i += 1
 			}
 			match sub.finalVal {
-				.Some(v) => AppendList(parts, asn1.EncodeTlv(0x82u8, v.AsSlice()))
+				.Some(v) => {
+					partsLen += BerTlvSize(v.Len())
+				}
 				.None => {}
 			}
-			let body: List[U8] = []
-			AppendList(body, asn1.EncodeOctetString(StrToBytes(sub.attribute).AsSlice()))
-			AppendList(body, asn1.EncodeSequence(parts.AsSlice()))
-			.Ok(asn1.EncodeTlv(0xA4u8, body.AsSlice()))
+			.Ok(BerTlvSize(BerTlvSize(sub.attribute.Len()) + BerTlvSize(partsLen)))
+		}
+		.GreaterOrEqual(attr, val) => .Ok(BerTlvSize(BerTlvSize(attr.Len()) + BerTlvSize(val.Len())))
+		.LessOrEqual(attr, val) => .Ok(BerTlvSize(BerTlvSize(attr.Len()) + BerTlvSize(val.Len())))
+		.Present(attr) => .Ok(BerTlvSize(attr.Len()))
+		.ApproxMatch(attr, val) => .Ok(BerTlvSize(BerTlvSize(attr.Len()) + BerTlvSize(val.Len())))
+	}
+}
+
+fun AppendFilterBer(out: List[U8], f: LdapFilter, depth: I64, maxDepth: I64) -> Unit ! LdapError {
+	if depth > maxDepth {
+		return .Err(LdapError.New(.LimitExceeded, "filter nesting exceeds maxFilterDepth"))
+	}
+	match f {
+		.And(items) => {
+			let s = items.AsSlice()
+			var bodyLen: I64 = 0
+			var i: I64 = 0
+			for i < s.Len() {
+				bodyLen += try FilterBerSize(s[i], depth + 1, maxDepth)
+				i += 1
+			}
+			AppendBerHeader(out, 0xA0u8, bodyLen)
+			i = 0
+			for i < s.Len() {
+				try AppendFilterBer(out, s[i], depth + 1, maxDepth)
+				i += 1
+			}
+		}
+		.Or(items) => {
+			let s = items.AsSlice()
+			var bodyLen: I64 = 0
+			var i: I64 = 0
+			for i < s.Len() {
+				bodyLen += try FilterBerSize(s[i], depth + 1, maxDepth)
+				i += 1
+			}
+			AppendBerHeader(out, 0xA1u8, bodyLen)
+			i = 0
+			for i < s.Len() {
+				try AppendFilterBer(out, s[i], depth + 1, maxDepth)
+				i += 1
+			}
+		}
+		.Not(items) => {
+			if items.Len() != 1 {
+				return .Err(LdapError.New(.InvalidFilter, "NOT filter must wrap one child"))
+			}
+			let innerLen = try FilterBerSize(items[0], depth + 1, maxDepth)
+			AppendBerHeader(out, 0xA2u8, innerLen)
+			try AppendFilterBer(out, items[0], depth + 1, maxDepth)
+		}
+		.Equality(attr, val) => {
+			let bodyLen = BerTlvSize(attr.Len()) + BerTlvSize(val.Len())
+			AppendBerHeader(out, 0xA3u8, bodyLen)
+			AppendBerOctetSlice(out, attr.Bytes())
+			AppendBerOctetSlice(out, val.AsSlice())
+		}
+		.Substrings(sub) => {
+			var partsLen: I64 = 0
+			match sub.initial {
+				.Some(v) => {
+					partsLen += BerTlvSize(v.Len())
+				}
+				.None => {}
+			}
+			let any = sub.any.AsSlice()
+			var i: I64 = 0
+			for i < any.Len() {
+				partsLen += BerTlvSize(any[i].Len())
+				i += 1
+			}
+			match sub.finalVal {
+				.Some(v) => {
+					partsLen += BerTlvSize(v.Len())
+				}
+				.None => {}
+			}
+			let bodyLen = BerTlvSize(sub.attribute.Len()) + BerTlvSize(partsLen)
+			AppendBerHeader(out, 0xA4u8, bodyLen)
+			AppendBerOctetSlice(out, sub.attribute.Bytes())
+			AppendBerHeader(out, 0x30u8, partsLen)
+			match sub.initial {
+				.Some(v) => AppendBerTlvSlice(out, 0x80u8, v.AsSlice())
+				.None => {}
+			}
+			i = 0
+			for i < any.Len() {
+				AppendBerTlvSlice(out, 0x81u8, any[i].AsSlice())
+				i += 1
+			}
+			match sub.finalVal {
+				.Some(v) => AppendBerTlvSlice(out, 0x82u8, v.AsSlice())
+				.None => {}
+			}
 		}
 		.GreaterOrEqual(attr, val) => {
-			let body: List[U8] = []
-			AppendList(body, asn1.EncodeOctetString(StrToBytes(attr).AsSlice()))
-			AppendList(body, asn1.EncodeOctetString(val.AsSlice()))
-			.Ok(asn1.EncodeTlv(0xA5u8, body.AsSlice()))
+			let bodyLen = BerTlvSize(attr.Len()) + BerTlvSize(val.Len())
+			AppendBerHeader(out, 0xA5u8, bodyLen)
+			AppendBerOctetSlice(out, attr.Bytes())
+			AppendBerOctetSlice(out, val.AsSlice())
 		}
 		.LessOrEqual(attr, val) => {
-			let body: List[U8] = []
-			AppendList(body, asn1.EncodeOctetString(StrToBytes(attr).AsSlice()))
-			AppendList(body, asn1.EncodeOctetString(val.AsSlice()))
-			.Ok(asn1.EncodeTlv(0xA6u8, body.AsSlice()))
+			let bodyLen = BerTlvSize(attr.Len()) + BerTlvSize(val.Len())
+			AppendBerHeader(out, 0xA6u8, bodyLen)
+			AppendBerOctetSlice(out, attr.Bytes())
+			AppendBerOctetSlice(out, val.AsSlice())
 		}
-		.Present(attr) => .Ok(asn1.EncodeTlv(0x87u8, StrToBytes(attr).AsSlice()))
+		.Present(attr) => AppendBerTlvSlice(out, 0x87u8, attr.Bytes())
 		.ApproxMatch(attr, val) => {
-			let body: List[U8] = []
-			AppendList(body, asn1.EncodeOctetString(StrToBytes(attr).AsSlice()))
-			AppendList(body, asn1.EncodeOctetString(val.AsSlice()))
-			.Ok(asn1.EncodeTlv(0xA8u8, body.AsSlice()))
+			let bodyLen = BerTlvSize(attr.Len()) + BerTlvSize(val.Len())
+			AppendBerHeader(out, 0xA8u8, bodyLen)
+			AppendBerOctetSlice(out, attr.Bytes())
+			AppendBerOctetSlice(out, val.AsSlice())
 		}
 	}
+	.Ok(.())
+}
+
+/// Encodes an RFC 4511 `Filter` TLV directly into a single exact-sized BER buffer.
+pub fun EncodeFilterBer(f: LdapFilter, depth: I64, maxDepth: I64) -> List[U8] ! LdapError {
+	let totalLen = try FilterBerSize(f, depth, maxDepth)
+	let out = List[U8].WithCapacity(totalLen)
+	try AppendFilterBer(out, f, depth, maxDepth)
+	.Ok(out)
 }
 
 /// Builds a SASL PLAIN payload (`authzid\0authcid\0password`). Zeroizes password copy on return.
 pub fun BuildSaslPlainCreds(authzid: String, authcid: String, password: List[U8]) -> List[U8] {
 	let pwCopy = bytes.CloneBytes(password)
 	defer ZeroizeBytes(pwCopy)
-	let out: List[U8] = []
-	bytes.AppendString(out, authzid)
+	let out = List[U8].WithCapacity(authzid.Len() + authcid.Len() + pwCopy.Len() + 2)
+	if authzid.Len() > 0 {
+		out.AppendSlice(authzid.Bytes())
+	}
 	out.Push(0u8)
-	bytes.AppendString(out, authcid)
+	if authcid.Len() > 0 {
+		out.AppendSlice(authcid.Bytes())
+	}
 	out.Push(0u8)
-	bytes.AppendList(out, pwCopy)
+	if pwCopy.Len() > 0 {
+		out.AppendSlice(pwCopy.AsSlice())
+	}
 	out
 }
 
-/// Encodes an `LdapMessage` into RFC 4511 BER bytes using `asn1`.
+/// Encodes an `LdapMessage` into RFC 4511 BER bytes in a single exact-capacity allocation.
 pub fun EncodeMessage(msg: LdapMessage) -> List[U8] ! LdapError {
 	let maxDepth = LdapLimits.Default().maxFilterDepth
-	let opTlv: List[U8] = match msg.op {
+	let msgIdLen = BerIntTlvSize(msg.messageId)
+	match msg.op {
+		.SearchResultEntry(entry) => {
+			let attrs = entry.attributes.AsSlice()
+			var attrsBodyLen: I64 = 0
+			var i: I64 = 0
+			for i < attrs.Len() {
+				attrsBodyLen += AttributeTlvSize(attrs[i])
+				i += 1
+			}
+			let opBodyLen = BerTlvSize(entry.dn.Len()) + BerTlvSize(attrsBodyLen)
+			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			AppendBerHeader(out, TAG_SEARCH_RESULT_ENTRY, opBodyLen)
+			AppendBerOctetSlice(out, entry.dn.Bytes())
+			AppendBerHeader(out, 0x30u8, attrsBodyLen)
+			i = 0
+			for i < attrs.Len() {
+				AppendAttribute(out, attrs[i])
+				i += 1
+			}
+			.Ok(out)
+		}
+		.SearchRequest(req) => {
+			let filterLen = try FilterBerSize(req.filter, 0, maxDepth)
+			let reqAttrs = req.attributes.AsSlice()
+			var attrsBodyLen: I64 = 0
+			var i: I64 = 0
+			for i < reqAttrs.Len() {
+				attrsBodyLen += BerTlvSize(reqAttrs[i].Len())
+				i += 1
+			}
+			let opBodyLen = BerTlvSize(req.baseObject.Len()) + BerIntTlvSize(req.scope.ToCode()) +
+				BerIntTlvSize(req.derefAliases.ToCode()) + BerIntTlvSize(req.sizeLimit) +
+				BerIntTlvSize(req.timeLimit) + 3 + filterLen + BerTlvSize(attrsBodyLen)
+			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			AppendBerHeader(out, TAG_SEARCH_REQUEST, opBodyLen)
+			AppendBerOctetSlice(out, req.baseObject.Bytes())
+			AppendBerIntWithTag(out, TAG_ENUMERATED, req.scope.ToCode())
+			AppendBerIntWithTag(out, TAG_ENUMERATED, req.derefAliases.ToCode())
+			AppendBerIntWithTag(out, 0x02u8, req.sizeLimit)
+			AppendBerIntWithTag(out, 0x02u8, req.timeLimit)
+			AppendBerBool(out, req.typesOnly)
+			try AppendFilterBer(out, req.filter, 0, maxDepth)
+			AppendBerHeader(out, 0x30u8, attrsBodyLen)
+			i = 0
+			for i < reqAttrs.Len() {
+				AppendBerOctetSlice(out, reqAttrs[i].Bytes())
+				i += 1
+			}
+			.Ok(out)
+		}
 		.BindRequest(req) => {
-			let body: List[U8] = []
-			AppendList(body, asn1.EncodeI64(req.version))
-			AppendList(body, asn1.EncodeOctetString(StrToBytes(req.name).AsSlice()))
 			match req.auth {
 				.Simple(pw) => {
 					let pwBuf = bytes.CloneBytes(pw)
 					defer ZeroizeBytes(pwBuf)
-					AppendList(body, asn1.EncodeTlv(0x80u8, pwBuf.AsSlice()))
+					let opBodyLen = BerIntTlvSize(req.version) + BerTlvSize(req.name.Len()) + BerTlvSize(pwBuf.Len())
+					let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+					let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+					AppendBerHeader(out, 0x30u8, envBodyLen)
+					AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+					AppendBerHeader(out, TAG_BIND_REQUEST, opBodyLen)
+					AppendBerIntWithTag(out, 0x02u8, req.version)
+					AppendBerOctetSlice(out, req.name.Bytes())
+					AppendBerTlvSlice(out, 0x80u8, pwBuf.AsSlice())
+					.Ok(out)
 				}
 				.Sasl(mech, creds) => {
 					let credBuf = bytes.CloneBytes(creds)
 					defer ZeroizeBytes(credBuf)
-					let sasl: List[U8] = []
-					AppendList(sasl, asn1.EncodeOctetString(StrToBytes(mech).AsSlice()))
+					let saslBodyLen = BerTlvSize(mech.Len()) + (if credBuf.Len() > 0 {
+						BerTlvSize(credBuf.Len())
+					} else {
+						0
+					})
+					let opBodyLen = BerIntTlvSize(req.version) + BerTlvSize(req.name.Len()) + BerTlvSize(saslBodyLen)
+					let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+					let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+					AppendBerHeader(out, 0x30u8, envBodyLen)
+					AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+					AppendBerHeader(out, TAG_BIND_REQUEST, opBodyLen)
+					AppendBerIntWithTag(out, 0x02u8, req.version)
+					AppendBerOctetSlice(out, req.name.Bytes())
+					AppendBerHeader(out, 0xA3u8, saslBodyLen)
+					AppendBerOctetSlice(out, mech.Bytes())
 					if credBuf.Len() > 0 {
-						AppendList(sasl, asn1.EncodeOctetString(credBuf.AsSlice()))
+						AppendBerOctetSlice(out, credBuf.AsSlice())
 					}
-					AppendList(body, asn1.EncodeTlv(0xA3u8, sasl.AsSlice()))
+					.Ok(out)
 				}
 			}
-			asn1.EncodeTlv(TAG_BIND_REQUEST, body.AsSlice())
 		}
 		.BindResponse(resp) => {
-			let body = EncodeLdapResultBody(resp.result)
+			let credLen = match resp.serverSaslCreds {
+				.Some(c) => BerTlvSize(c.Len())
+				.None => 0
+			}
+			let opBodyLen = LdapResultBodySize(resp.result) + credLen
+			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			AppendBerHeader(out, TAG_BIND_RESPONSE, opBodyLen)
+			AppendLdapResultBody(out, resp.result)
 			match resp.serverSaslCreds {
-				.Some(c) => AppendList(body, asn1.EncodeTlv(0x87u8, c.AsSlice()))
+				.Some(c) => AppendBerTlvSlice(out, 0x87u8, c.AsSlice())
 				.None => {}
 			}
-			asn1.EncodeTlv(TAG_BIND_RESPONSE, body.AsSlice())
+			.Ok(out)
 		}
-		.UnbindRequest => asn1.EncodeTlv(TAG_UNBIND_REQUEST, b"")
-		.SearchRequest(req) => {
-			let body: List[U8] = []
-			AppendList(body, asn1.EncodeOctetString(StrToBytes(req.baseObject).AsSlice()))
-			AppendList(body, EncodeEnum(req.scope.ToCode()))
-			AppendList(body, EncodeEnum(req.derefAliases.ToCode()))
-			AppendList(body, asn1.EncodeI64(req.sizeLimit))
-			AppendList(body, asn1.EncodeI64(req.timeLimit))
-			AppendList(body, asn1.EncodeBool(req.typesOnly))
-			AppendList(body, try EncodeFilterBer(req.filter, 0, maxDepth))
-			let attrs: List[U8] = []
-			var i: I64 = 0
-			for i < req.attributes.Len() {
-				AppendList(attrs, asn1.EncodeOctetString(StrToBytes(req.attributes[i]).AsSlice()))
-				i += 1
-			}
-			AppendList(body, asn1.EncodeSequence(attrs.AsSlice()))
-			asn1.EncodeTlv(TAG_SEARCH_REQUEST, body.AsSlice())
+		.UnbindRequest => {
+			let envBodyLen = msgIdLen + 2
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			out.Push(TAG_UNBIND_REQUEST)
+			out.Push(0u8)
+			.Ok(out)
 		}
-		.SearchResultEntry(entry) => {
-			let attrs: List[U8] = []
-			var i: I64 = 0
-			for i < entry.attributes.Len() {
-				AppendList(attrs, EncodeAttribute(entry.attributes[i]))
-				i += 1
-			}
-			let body: List[U8] = []
-			AppendList(body, asn1.EncodeOctetString(StrToBytes(entry.dn).AsSlice()))
-			AppendList(body, asn1.EncodeSequence(attrs.AsSlice()))
-			asn1.EncodeTlv(TAG_SEARCH_RESULT_ENTRY, body.AsSlice())
+		.SearchResultDone(res) => {
+			let opBodyLen = LdapResultBodySize(res)
+			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			AppendBerHeader(out, TAG_SEARCH_RESULT_DONE, opBodyLen)
+			AppendLdapResultBody(out, res)
+			.Ok(out)
 		}
-		.SearchResultDone(res) => asn1.EncodeTlv(TAG_SEARCH_RESULT_DONE, EncodeLdapResultBody(res).AsSlice())
 		.ModifyRequest(req) => {
-			let changes: List[U8] = []
+			let chs = req.changes.AsSlice()
+			var changesBodyLen: I64 = 0
 			var i: I64 = 0
-			for i < req.changes.Len() {
-				let c = req.changes[i]
-				let chBody: List[U8] = []
-				AppendList(chBody, EncodeEnum(c.op.ToCode()))
-				AppendList(chBody, EncodeAttribute(c.attr))
-				AppendList(changes, asn1.EncodeSequence(chBody.AsSlice()))
+			for i < chs.Len() {
+				let c = chs[i]
+				changesBodyLen += BerTlvSize(BerIntTlvSize(c.op.ToCode()) + AttributeTlvSize(c.attr))
 				i += 1
 			}
-			let body: List[U8] = []
-			AppendList(body, asn1.EncodeOctetString(StrToBytes(req.object).AsSlice()))
-			AppendList(body, asn1.EncodeSequence(changes.AsSlice()))
-			asn1.EncodeTlv(TAG_MODIFY_REQUEST, body.AsSlice())
+			let opBodyLen = BerTlvSize(req.object.Len()) + BerTlvSize(changesBodyLen)
+			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			AppendBerHeader(out, TAG_MODIFY_REQUEST, opBodyLen)
+			AppendBerOctetSlice(out, req.object.Bytes())
+			AppendBerHeader(out, 0x30u8, changesBodyLen)
+			i = 0
+			for i < chs.Len() {
+				let c = chs[i]
+				let chBodyLen = BerIntTlvSize(c.op.ToCode()) + AttributeTlvSize(c.attr)
+				AppendBerHeader(out, 0x30u8, chBodyLen)
+				AppendBerIntWithTag(out, TAG_ENUMERATED, c.op.ToCode())
+				AppendAttribute(out, c.attr)
+				i += 1
+			}
+			.Ok(out)
 		}
-		.ModifyResponse(res) => asn1.EncodeTlv(TAG_MODIFY_RESPONSE, EncodeLdapResultBody(res).AsSlice())
+		.ModifyResponse(res) => {
+			let opBodyLen = LdapResultBodySize(res)
+			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			AppendBerHeader(out, TAG_MODIFY_RESPONSE, opBodyLen)
+			AppendLdapResultBody(out, res)
+			.Ok(out)
+		}
 		.AddRequest(entry) => {
-			let attrs: List[U8] = []
+			let attrs = entry.attributes.AsSlice()
+			var attrsBodyLen: I64 = 0
 			var i: I64 = 0
-			for i < entry.attributes.Len() {
-				AppendList(attrs, EncodeAttribute(entry.attributes[i]))
+			for i < attrs.Len() {
+				attrsBodyLen += AttributeTlvSize(attrs[i])
 				i += 1
 			}
-			let body: List[U8] = []
-			AppendList(body, asn1.EncodeOctetString(StrToBytes(entry.dn).AsSlice()))
-			AppendList(body, asn1.EncodeSequence(attrs.AsSlice()))
-			asn1.EncodeTlv(TAG_ADD_REQUEST, body.AsSlice())
+			let opBodyLen = BerTlvSize(entry.dn.Len()) + BerTlvSize(attrsBodyLen)
+			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			AppendBerHeader(out, TAG_ADD_REQUEST, opBodyLen)
+			AppendBerOctetSlice(out, entry.dn.Bytes())
+			AppendBerHeader(out, 0x30u8, attrsBodyLen)
+			i = 0
+			for i < attrs.Len() {
+				AppendAttribute(out, attrs[i])
+				i += 1
+			}
+			.Ok(out)
 		}
-		.AddResponse(res) => asn1.EncodeTlv(TAG_ADD_RESPONSE, EncodeLdapResultBody(res).AsSlice())
-		.DeleteRequest(dn) => asn1.EncodeTlv(TAG_DEL_REQUEST, StrToBytes(dn).AsSlice())
-		.DeleteResponse(res) => asn1.EncodeTlv(TAG_DEL_RESPONSE, EncodeLdapResultBody(res).AsSlice())
+		.AddResponse(res) => {
+			let opBodyLen = LdapResultBodySize(res)
+			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			AppendBerHeader(out, TAG_ADD_RESPONSE, opBodyLen)
+			AppendLdapResultBody(out, res)
+			.Ok(out)
+		}
+		.DeleteRequest(dn) => {
+			let envBodyLen = msgIdLen + BerTlvSize(dn.Len())
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			AppendBerTlvSlice(out, TAG_DEL_REQUEST, dn.Bytes())
+			.Ok(out)
+		}
+		.DeleteResponse(res) => {
+			let opBodyLen = LdapResultBodySize(res)
+			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			AppendBerHeader(out, TAG_DEL_RESPONSE, opBodyLen)
+			AppendLdapResultBody(out, res)
+			.Ok(out)
+		}
 		.CompareRequest(req) => {
-			let body: List[U8] = []
-			AppendList(body, asn1.EncodeOctetString(StrToBytes(req.entry).AsSlice()))
-			AppendList(body, EncodeAva(req.attribute, req.assertionValue))
-			asn1.EncodeTlv(TAG_COMPARE_REQUEST, body.AsSlice())
+			let avaBodyLen = BerTlvSize(req.attribute.Len()) + BerTlvSize(req.assertionValue.Len())
+			let opBodyLen = BerTlvSize(req.entry.Len()) + BerTlvSize(avaBodyLen)
+			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			AppendBerHeader(out, TAG_COMPARE_REQUEST, opBodyLen)
+			AppendBerOctetSlice(out, req.entry.Bytes())
+			AppendBerHeader(out, 0x30u8, avaBodyLen)
+			AppendBerOctetSlice(out, req.attribute.Bytes())
+			AppendBerOctetSlice(out, req.assertionValue.AsSlice())
+			.Ok(out)
 		}
-		.CompareResponse(res) => asn1.EncodeTlv(TAG_COMPARE_RESPONSE, EncodeLdapResultBody(res).AsSlice())
+		.CompareResponse(res) => {
+			let opBodyLen = LdapResultBodySize(res)
+			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			AppendBerHeader(out, TAG_COMPARE_RESPONSE, opBodyLen)
+			AppendLdapResultBody(out, res)
+			.Ok(out)
+		}
 		.ExtendedRequest(req) => {
-			let body: List[U8] = []
-			AppendList(body, asn1.EncodeTlv(0x80u8, StrToBytes(req.requestName).AsSlice()))
+			let valLen = match req.requestValue {
+				.Some(v) => BerTlvSize(v.Len())
+				.None => 0
+			}
+			let opBodyLen = BerTlvSize(req.requestName.Len()) + valLen
+			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			AppendBerHeader(out, TAG_EXTENDED_REQUEST, opBodyLen)
+			AppendBerTlvSlice(out, 0x80u8, req.requestName.Bytes())
 			match req.requestValue {
-				.Some(v) => AppendList(body, asn1.EncodeTlv(0x81u8, v.AsSlice()))
+				.Some(v) => AppendBerTlvSlice(out, 0x81u8, v.AsSlice())
 				.None => {}
 			}
-			asn1.EncodeTlv(TAG_EXTENDED_REQUEST, body.AsSlice())
+			.Ok(out)
 		}
 		.ExtendedResponse(resp) => {
-			let body = EncodeLdapResultBody(resp.result)
+			let nameLen = match resp.responseName {
+				.Some(n) => BerTlvSize(n.Len())
+				.None => 0
+			}
+			let valLen = match resp.responseValue {
+				.Some(v) => BerTlvSize(v.Len())
+				.None => 0
+			}
+			let opBodyLen = LdapResultBodySize(resp.result) + nameLen + valLen
+			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			AppendBerHeader(out, TAG_EXTENDED_RESPONSE, opBodyLen)
+			AppendLdapResultBody(out, resp.result)
 			match resp.responseName {
-				.Some(n) => AppendList(body, asn1.EncodeTlv(0x8Au8, StrToBytes(n).AsSlice()))
+				.Some(n) => AppendBerTlvSlice(out, 0x8Au8, n.Bytes())
 				.None => {}
 			}
 			match resp.responseValue {
-				.Some(v) => AppendList(body, asn1.EncodeTlv(0x8Bu8, v.AsSlice()))
+				.Some(v) => AppendBerTlvSlice(out, 0x8Bu8, v.AsSlice())
 				.None => {}
 			}
-			asn1.EncodeTlv(TAG_EXTENDED_RESPONSE, body.AsSlice())
+			.Ok(out)
 		}
 	}
-	let envelope: List[U8] = []
-	AppendList(envelope, asn1.EncodeI64(msg.messageId))
-	AppendList(envelope, opTlv)
-	.Ok(asn1.EncodeSequence(envelope.AsSlice()))
 }
 
 fun DecodeLdapResult(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> LdapResult ! LdapError {

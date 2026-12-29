@@ -1,6 +1,6 @@
 [package]
 name = "ldap"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin LDAPv3 client and Sans-IO RFC 4511/4515 codec reusing asn1 and tls, with StartTLS, SASL PLAIN/EXTERNAL, strict filter/DN escaping, BER anti-bomb caps, and password zeroization."

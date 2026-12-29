@@ -1,19 +1,24 @@
 //! RFC 4511 LDAPv3 protocol types, tags, result codes, limits, and memory zeroization helper.
 
-import bytes
-
+@Inline
 fun StrToBytes(s: String) -> List[U8] {
-	bytes.FromStringBytes(s)
+	let b = s.Bytes()
+	if b.Len() == 0 {
+		return []
+	}
+	let out = List[U8].WithCapacity(b.Len())
+	out.AppendSlice(b)
+	out
 }
 
+@Inline
 fun ListBytesToStr(data: List[U8]) -> String {
-	bytes.ToStringBytes(data)
+	String.FromBytes(data.AsSlice())
 }
 
+@Inline
 fun SliceBytesToStr(data: Slice[U8]) -> String {
-	let tmp = List[U8].WithCapacity(data.Len())
-	bytes.AppendSlice(tmp, data)
-	bytes.ToStringBytes(tmp)
+	String.FromBytes(data)
 }
 
 /// RFC 4511 / RFC 4513 StartTLS Extended Operation OID.

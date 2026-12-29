@@ -93,10 +93,11 @@ fun WriteAllConn(var conn: LdapConn, data: List[U8]) -> Unit ! LdapError {
 	match conn {
 		.Plain(tcp0) => {
 			var tcp = tcp0
+			let src = data.AsSlice()
+			let total = src.Len()
 			var sent: I64 = 0
-			for sent < data.Len() {
-				let rem = bytes.SliceBytes(data, sent, data.Len())
-				let n = match tcp.Write(rem.AsSlice()) {
+			for sent < total {
+				let n = match tcp.Write(src[sent..total]) {
 					.Ok(w) => w
 					.Err(e) => return .Err(LdapError.New(.IoError, e.ToString()))
 				}

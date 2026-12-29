@@ -2,13 +2,30 @@
 
 import bytes
 
+const LDAP_HEX_LOWER: String = "0123456789abcdef"
+
 /// Escapes an untrusted value for safe embedding in an RFC 4515 LDAP search filter.
 /// Escapes `*`, `(`, `)`, `\`, and NUL (`0x00`) as lowercase `\xx` hex sequences.
 pub fun EscapeFilterValue(s: String) -> String {
-	let sb = StringBuilder.WithCapacity(s.Len())
+	let src = s.Bytes()
+	let n = src.Len()
 	var i: I64 = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
+	for i < n {
+		let b = src[i]
+		if b == b'*' || b == b'(' || b == b')' || b == b'\\' || b == 0x00u8 {
+			break
+		}
+		i += 1
+	}
+	if i == n {
+		return s
+	}
+	let sb = StringBuilder.WithCapacity(n + 8)
+	if i > 0 {
+		sb.Append(s.Slice(0, i))
+	}
+	for i < n {
+		let b = src[i]
 		if b == b'*' {
 			sb.Append("\\2a")
 		} else if b == b'(' {
@@ -29,11 +46,31 @@ pub fun EscapeFilterValue(s: String) -> String {
 
 /// Escapes an untrusted RDN attribute value per RFC 4514 Section 2.4 to prevent DN injection.
 pub fun EscapeDnValue(s: String) -> String {
-	let n = s.Len()
-	let sb = StringBuilder.WithCapacity(n)
+	let src = s.Bytes()
+	let n = src.Len()
+	if n == 0 {
+		return s
+	}
 	var i: I64 = 0
 	for i < n {
-		let b = s.ByteAt(i)
+		let b = src[i]
+		let isLeadSpecial = i == 0 && (b == b' ' || b == b'#')
+		let isTrailSpace = i == n - 1 && b == b' '
+		if isLeadSpecial || isTrailSpace || b == b',' || b == b'+' || b == b'"' ||
+				b == b'\\' || b == b'<' || b == b'>' || b == b';' || b == b'=' || b == 0x00u8 {
+			break
+		}
+		i += 1
+	}
+	if i == n {
+		return s
+	}
+	let sb = StringBuilder.WithCapacity(n + 8)
+	if i > 0 {
+		sb.Append(s.Slice(0, i))
+	}
+	for i < n {
+		let b = src[i]
 		let isLeadSpecial = i == 0 && (b == b' ' || b == b'#')
 		let isTrailSpace = i == n - 1 && b == b' '
 		if isLeadSpecial || isTrailSpace || b == b',' || b == b'+' || b == b'"' ||
@@ -50,19 +87,18 @@ pub fun EscapeDnValue(s: String) -> String {
 	sb.Build()
 }
 
-fun HexByte(b: U8) -> String {
-	let tmp: List[U8] = [b]
-	bytes.HexEncode(tmp)
-}
-
 /// Encodes raw filter assertion bytes with RFC 4515 escaping (escaping control/non-ASCII too).
 fun AppendEscapedBytes(sb: StringBuilder, data: List[U8]) {
+	let src = data.AsSlice()
+	let n = src.Len()
+	let hex = LDAP_HEX_LOWER.Bytes()
 	var i: I64 = 0
-	for i < data.Len() {
-		let b = data[i]
+	for i < n {
+		let b = src[i]
 		if b == b'*' || b == b'(' || b == b')' || b == b'\\' || b == 0x00u8 || b < 0x20u8 || b >= 0x7Fu8 {
 			sb.AppendByte(b'\\')
-			sb.Append(HexByte(b))
+			sb.AppendByte(hex[((b >> 4u8) & 0x0Fu8) as I64])
+			sb.AppendByte(hex[(b & 0x0Fu8) as I64])
 		} else {
 			sb.AppendByte(b)
 		}
@@ -168,32 +204,25 @@ pub fun FormatFilter(f: LdapFilter) -> String ! LdapError {
 
 struct FilterParser {
 	src: String
+	srcBytes: Slice[U8]
+	len: I64
 	pos: I64
 	maxDepth: I64
 }
 
 def FilterParser {
-	fun Peek(self) -> ?U8 {
-		if self.pos >= self.src.Len() {
-			return .None
-		}
-		.Some(self.src.ByteAt(self.pos))
-	}
-
 	fun ParseFilter(var self, depth: I64) -> LdapFilter ! LdapError {
 		if depth > self.maxDepth {
 			return .Err(LdapError.New(.LimitExceeded, "filter nesting exceeds maxFilterDepth"))
 		}
-		match self.Peek() {
-			.Some(b'(') => {
-				self.pos += 1
-			}
-			_ => return .Err(LdapError.New(.InvalidFilter, "expected '(' at offset ${self.pos}"))
+		if self.pos >= self.len || self.srcBytes[self.pos] != b'(' {
+			return .Err(LdapError.New(.InvalidFilter, "expected '(' at offset ${self.pos}"))
 		}
-		let next = match self.Peek() {
-			.Some(b) => b
-			.None => return .Err(LdapError.New(.InvalidFilter, "unexpected end of filter"))
+		self.pos += 1
+		if self.pos >= self.len {
+			return .Err(LdapError.New(.InvalidFilter, "unexpected end of filter"))
 		}
+		let next = self.srcBytes[self.pos]
 		let res = if next == b'&' {
 			self.pos += 1
 			let list = try self.ParseFilterList(depth + 1)
@@ -205,26 +234,23 @@ def FilterParser {
 		} else if next == b'!' {
 			self.pos += 1
 			let child = try self.ParseFilter(depth + 1)
-			LdapFilter.Not([child])
+			let wrapped = List[LdapFilter].WithCapacity(1)
+			wrapped.Push(child)
+			LdapFilter.Not(wrapped)
 		} else {
 			try self.ParseItem()
 		}
-		match self.Peek() {
-			.Some(b')') => {
-				self.pos += 1
-			}
-			_ => return .Err(LdapError.New(.InvalidFilter, "expected ')' at offset ${self.pos}"))
+		if self.pos >= self.len || self.srcBytes[self.pos] != b')' {
+			return .Err(LdapError.New(.InvalidFilter, "expected ')' at offset ${self.pos}"))
 		}
+		self.pos += 1
 		.Ok(res)
 	}
 
 	fun ParseFilterList(var self, depth: I64) -> List[LdapFilter] ! LdapError {
-		let items: List[LdapFilter] = []
-		for {
-			match self.Peek() {
-				.Some(b'(') => items.Push(try self.ParseFilter(depth))
-				_ => break
-			}
+		let items = List[LdapFilter].WithCapacity(4)
+		for self.pos < self.len && self.srcBytes[self.pos] == b'(' {
+			items.Push(try self.ParseFilter(depth))
 		}
 		if items.Len() == 0 {
 			return .Err(LdapError.New(.InvalidFilter, "logical filter requires at least one child"))
@@ -234,35 +260,35 @@ def FilterParser {
 
 	fun ParseItem(var self) -> LdapFilter ! LdapError {
 		let attrStart = self.pos
-		for self.pos < self.src.Len() {
-			let b = self.src.ByteAt(self.pos)
+		let n = self.len
+		var p = self.pos
+		for p < n {
+			let b = self.srcBytes[p]
 			if b == b'=' || b == b'~' || b == b'>' || b == b'<' {
 				break
 			}
 			if b == b'(' || b == b')' {
 				return .Err(LdapError.New(.InvalidFilter, "unexpected parenthesis in attribute name"))
 			}
-			self.pos += 1
+			p += 1
 		}
-		let attr = self.src.Slice(attrStart, self.pos)
-		if attr.Len() == 0 {
+		self.pos = p
+		if p == attrStart {
 			return .Err(LdapError.New(.InvalidFilter, "empty attribute name at offset ${attrStart}"))
 		}
-		let op = match self.Peek() {
-			.Some(b) => b
-			.None => return .Err(LdapError.New(.InvalidFilter, "missing comparison operator"))
+		let attr = self.src.Slice(attrStart, p)
+		if p >= n {
+			return .Err(LdapError.New(.InvalidFilter, "missing comparison operator"))
 		}
+		let op = self.srcBytes[p]
 		if op == b'=' {
-			self.pos += 1
+			self.pos = p + 1
 			return self.ParseEqualOrSubstring(attr)
 		} else if op == b'~' || op == b'>' || op == b'<' {
-			self.pos += 1
-			match self.Peek() {
-				.Some(b'=') => {
-					self.pos += 1
-				}
-				_ => return .Err(LdapError.New(.InvalidFilter, "expected '=' after operator"))
+			if p + 1 >= n || self.srcBytes[p + 1] != b'=' {
+				return .Err(LdapError.New(.InvalidFilter, "expected '=' after operator"))
 			}
+			self.pos = p + 2
 			let val = try self.ParseAssertionValue(false)
 			if op == b'~' {
 				.Ok(.ApproxMatch(attr, val))
@@ -277,44 +303,42 @@ def FilterParser {
 	}
 
 	fun ParseEqualOrSubstring(var self, attr: String) -> LdapFilter ! LdapError {
-		let parts: List[List[U8]] = []
-		var sawStar = false
-		for {
-			let seg = try self.ParseAssertionValue(true)
-			parts.Push(seg)
-			match self.Peek() {
-				.Some(b'*') => {
-					sawStar = true
-					self.pos += 1
-				}
-				_ => break
+		let first = try self.ParseAssertionValue(true)
+		if self.pos >= self.len || self.srcBytes[self.pos] != b'*' {
+			return .Ok(.Equality(attr, first))
+		}
+		// Consume first '*'
+		self.pos += 1
+		let second = try self.ParseAssertionValue(true)
+		if self.pos >= self.len || self.srcBytes[self.pos] != b'*' {
+			if first.Len() == 0 && second.Len() == 0 {
+				return .Ok(.Present(attr))
 			}
+			let initial: ?List[U8] = if first.Len() > 0 { .Some(first) } else { .None }
+			let finalVal: ?List[U8] = if second.Len() > 0 {
+				.Some(second)
+			} else {
+				.None
+			}
+			return .Ok(.Substrings(SubstringFilter{
+				attribute: attr
+				initial: initial
+				any: []
+				finalVal: finalVal
+			}))
 		}
-		if !sawStar {
-			return .Ok(.Equality(attr, parts[0]))
-		}
-		if parts.Len() == 2 && parts[0].Len() == 0 && parts[1].Len() == 0 {
-			return .Ok(.Present(attr))
-		}
-		let initial: ?List[U8] = if parts[0].Len() > 0 {
-			.Some(parts[0])
-		} else {
-			.None
-		}
-		let lastIdx = parts.Len() - 1
-		let finalVal: ?List[U8] = if parts[lastIdx].Len() > 0 {
-			.Some(parts[lastIdx])
-		} else {
-			.None
-		}
+		// Multiple '*' segments: collect middle non-empty segments into `any`.
+		let initial: ?List[U8] = if first.Len() > 0 { .Some(first) } else { .None }
 		let any: List[List[U8]] = []
-		var i: I64 = 1
-		for i < lastIdx {
-			if parts[i].Len() > 0 {
-				any.Push(parts[i])
+		var prev = second
+		for self.pos < self.len && self.srcBytes[self.pos] == b'*' {
+			self.pos += 1
+			if prev.Len() > 0 {
+				any.Push(prev)
 			}
-			i += 1
+			prev = try self.ParseAssertionValue(true)
 		}
+		let finalVal: ?List[U8] = if prev.Len() > 0 { .Some(prev) } else { .None }
 		.Ok(.Substrings(SubstringFilter{
 			attribute: attr
 			initial: initial
@@ -324,37 +348,81 @@ def FilterParser {
 	}
 
 	fun ParseAssertionValue(var self, stopAtStar: Bool) -> List[U8] ! LdapError {
-		let out: List[U8] = []
-		for self.pos < self.src.Len() {
-			let b = self.src.ByteAt(self.pos)
+		let start = self.pos
+		let n = self.len
+		var p = start
+		var hasEscape = false
+		for p < n {
+			let b = self.srcBytes[p]
 			if b == b')' {
 				break
 			}
 			if b == b'(' {
+				self.pos = p
 				return .Err(LdapError.New(.InvalidFilter, "unescaped '(' in assertion value"))
 			}
 			if stopAtStar && b == b'*' {
 				break
 			}
 			if b == b'\\' {
-				if self.pos + 2 >= self.src.Len() {
+				hasEscape = true
+				break
+			}
+			p += 1
+		}
+		if !hasEscape {
+			self.pos = p
+			let segLen = p - start
+			if segLen == 0 {
+				return .Ok([])
+			}
+			let out = List[U8].WithCapacity(segLen)
+			out.AppendSlice(self.srcBytes[start..p])
+			return .Ok(out)
+		}
+		let out = List[U8].WithCapacity(p - start + 8)
+		if p > start {
+			out.AppendSlice(self.srcBytes[start..p])
+		}
+		for p < n {
+			let b = self.srcBytes[p]
+			if b == b')' {
+				break
+			}
+			if b == b'(' {
+				self.pos = p
+				return .Err(LdapError.New(.InvalidFilter, "unescaped '(' in assertion value"))
+			}
+			if stopAtStar && b == b'*' {
+				break
+			}
+			if b == b'\\' {
+				if p + 2 >= n {
+					self.pos = p
 					return .Err(LdapError.New(.InvalidFilter, "truncated hex escape in filter"))
 				}
-				let hi = match bytes.HexNibble(self.src.ByteAt(self.pos + 1)) {
+				let hi = match bytes.HexNibble(self.srcBytes[p + 1]) {
 					.Some(v) => v
-					.None => return .Err(LdapError.New(.InvalidFilter, "invalid hex escape digit"))
+					.None => {
+						self.pos = p
+						return .Err(LdapError.New(.InvalidFilter, "invalid hex escape digit"))
+					}
 				}
-				let lo = match bytes.HexNibble(self.src.ByteAt(self.pos + 2)) {
+				let lo = match bytes.HexNibble(self.srcBytes[p + 2]) {
 					.Some(v) => v
-					.None => return .Err(LdapError.New(.InvalidFilter, "invalid hex escape digit"))
+					.None => {
+						self.pos = p
+						return .Err(LdapError.New(.InvalidFilter, "invalid hex escape digit"))
+					}
 				}
 				out.Push(((hi << 4) | lo) as U8)
-				self.pos += 3
+				p += 3
 			} else {
 				out.Push(b)
-				self.pos += 1
+				p += 1
 			}
 		}
+		self.pos = p
 		.Ok(out)
 	}
 }
@@ -362,15 +430,23 @@ def FilterParser {
 /// Parses an RFC 4515 LDAP search filter string into an `LdapFilter` AST using `limits`.
 pub fun ParseFilterWithLimits(src: String, limits: LdapLimits) -> LdapFilter ! LdapError {
 	try limits.Validate()
-	if src.Len() == 0 {
+	let srcBytes = src.Bytes()
+	let n = srcBytes.Len()
+	if n == 0 {
 		return .Err(LdapError.New(.InvalidFilter, "empty filter string"))
 	}
-	if src.Len() > limits.maxFilterLen {
+	if n > limits.maxFilterLen {
 		return .Err(LdapError.New(.LimitExceeded, "filter exceeds maxFilterLen"))
 	}
-	var parser = FilterParser{ src: src; pos: 0; maxDepth: limits.maxFilterDepth }
+	var parser = FilterParser{
+		src: src
+		srcBytes: srcBytes
+		len: n
+		pos: 0
+		maxDepth: limits.maxFilterDepth
+	}
 	let filter = try parser.ParseFilter(0)
-	if parser.pos != src.Len() {
+	if parser.pos != n {
 		return .Err(LdapError.New(.InvalidFilter, "trailing characters after filter at offset ${parser.pos}"))
 	}
 	.Ok(filter)
