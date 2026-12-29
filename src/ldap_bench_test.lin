@@ -1,0 +1,41 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchLdapSearchEntryRoundTrip(b: ^testing.Bench) {
+	let msg = LdapMessage{
+		messageId: 42
+		op: .SearchResultEntry(LdapEntry{
+			dn: "uid=alice,ou=users,dc=example,dc=com"
+			attributes: [
+				LdapAttribute.FromStrings("uid", ["alice"]),
+				LdapAttribute.FromStrings("cn", ["Alice Wonderland"]),
+				LdapAttribute.FromStrings("mail", ["alice@example.com"]),
+			]
+		})
+	}
+	b.Iter { =>
+		let wire = match EncodeMessage(msg) {
+			.Ok(w) => w
+			.Err(_) => panic "encode failed"
+		}
+		let dec = match DecodeMessage(wire.AsSlice()) {
+			.Ok(m) => m
+			.Err(_) => panic "decode failed"
+		}
+		b.Keep(dec.messageId)
+	}
+}
+
+@Bench
+fun BenchParseRfc4515Filter(b: ^testing.Bench) {
+	let src = "(&(objectClass=inetOrgPerson)(|(uid=alice)(mail=a*b@example.com))(!(disabled=TRUE)))"
+	b.Iter { =>
+		let f = match ParseFilter(src) {
+			.Ok(v) => v
+			.Err(_) => panic "filter parse failed"
+		}
+		b.Keep(f)
+	}
+}

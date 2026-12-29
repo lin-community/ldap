@@ -1,0 +1,67 @@
+//! Structured error types for `ldap`.
+
+/// Classification of LDAP codec, filter, security-limit, and transport failures.
+pub enum LdapErrorKind {
+	InvalidMessage
+	InvalidFilter
+	InvalidTag
+	LimitExceeded
+	UnexpectedResponse
+	IoError
+	TlsError
+	ResultError
+}
+
+def LdapErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidMessage => "invalid LDAP message"
+			.InvalidFilter => "invalid RFC 4515 filter"
+			.InvalidTag => "unexpected ASN.1 tag"
+			.LimitExceeded => "limit exceeded"
+			.UnexpectedResponse => "unexpected LDAP response"
+			.IoError => "network I/O error"
+			.TlsError => "TLS error"
+			.ResultError => "LDAP server returned error result"
+		}
+	}
+}
+
+/// Structured error carrying error kind, optional LDAP `resultCode`, and message.
+pub struct LdapError {
+	pub kind: LdapErrorKind
+	pub resultCode: I64 = 0
+	pub message: String
+}
+
+def LdapError {
+	pub fun New(kind: LdapErrorKind, message: String) -> LdapError {
+		LdapError{ kind: kind; resultCode: 0; message: message }
+	}
+
+	pub fun Result(resultCode: I64, message: String) -> LdapError {
+		LdapError{ kind: .ResultError; resultCode: resultCode; message: message }
+	}
+
+	pub fun Kind(self) -> LdapErrorKind {
+		self.kind
+	}
+}
+
+def LdapError: ToString {
+	pub fun ToString(self) -> String {
+		if self.kind == .ResultError {
+			return "ldap: resultCode=${self.resultCode}: ${self.message}"
+		}
+		if self.message.Len() > 0 {
+			return "ldap: ${self.kind.ToString()}: ${self.message}"
+		}
+		"ldap: ${self.kind.ToString()}"
+	}
+}
+
+def LdapErrorKind: Eq {
+	pub fun Eq(self, other: LdapErrorKind) -> Bool {
+		self.ToString() == other.ToString()
+	}
+}

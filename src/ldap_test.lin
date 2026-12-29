@@ -1,0 +1,258 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MustOk[T](t: ^testing.Test, r: T ! LdapError) -> T {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("unexpected ldap error: ${e.ToString()}")
+			panic e.ToString()
+		}
+	}
+}
+
+@Test
+fun TestEscapeFilterAndDnInjection(t: ^testing.Test) {
+	let payload = "admin)(|(uid=*\\00"
+	let escaped = EscapeFilterValue(payload)
+	t.Equal(escaped, #"admin\29\28|\28uid=\2a\5c00"#)
+	// Verify parsed filter stays strictly a single equality assertion (no injection!)
+	let safeFilter = "(uid=${escaped})"
+	let ast = MustOk(t, ParseFilter(safeFilter))
+	match ast {
+		.Equality(attr, val) => {
+			t.Equal(attr, "uid")
+			t.Equal(ListBytesToStr(val), payload)
+		}
+		_ => t.Fail("filter injection succeeded!")
+	}
+	// RFC 4514 DN escaping
+	t.Equal(
+		EscapeDnValue("#leading,plus+quote\"semi;lt<gt>eq=trail "),
+		##"\#leading\,plus\+quote\"semi\;lt\<gt\>eq\=trail\ "##,
+	)
+	t.Equal(EscapeDnValue(" leading"), "\\ leading")
+}
+
+@Test
+fun TestRfc4515FilterRoundTrip(t: ^testing.Test) {
+	let samples = [
+		"(objectClass=*)",
+		"(uid=alice)",
+		"(age>=21)",
+		"(score<=100)",
+		"(cn~=john)",
+		"(mail=ali*ce@example.com)",
+		"(&(objectClass=inetOrgPerson)(|(uid=alice)(!(disabled=TRUE))))",
+	]
+	var i: I64 = 0
+	for i < samples.Len() {
+		let parsed = MustOk(t, ParseFilter(samples[i]))
+		let formatted = MustOk(t, FormatFilter(parsed))
+		let reparsed = MustOk(t, ParseFilter(formatted))
+		t.Equal(MustOk(t, FormatFilter(reparsed)), formatted)
+		// BER round-trip via EncodeFilterBer
+		let ber = MustOk(t, EncodeFilterBer(parsed, 0, 32))
+		t.Assert(ber.Len() > 2)
+		i += 1
+	}
+	// Hex escape decoding
+	let hexF = MustOk(t, ParseFilter(#"(cn=a\2ab\28c\29)"#))
+	match hexF {
+		.Equality(attr, val) => {
+			t.Equal(attr, "cn")
+			t.Equal(ListBytesToStr(val), "a*b(c)")
+		}
+		_ => t.Fail("expected equality filter")
+	}
+	// Depth bomb rejected
+	var deep = "(a=b)"
+	var d: I64 = 0
+	for d < 40 {
+		deep = "(!${deep})"
+		d += 1
+	}
+	match ParseFilter(deep) {
+		.Err(e) => t.Equal(e.Kind(), LdapErrorKind.LimitExceeded)
+		.Ok(_) => t.Fail("expected LimitExceeded for deep filter")
+	}
+}
+
+@Test
+fun TestRfc4511MessagesRoundTrip(t: ^testing.Test) {
+	// BindRequest Simple + Zeroize check
+	let pw = StrToBytes("s3cr3t!")
+	let bindMsg = LdapMessage{
+		messageId: 1
+		op: .BindRequest(BindRequest{ version: 3; name: "cn=admin,dc=example,dc=com"; auth: .Simple(pw) })
+	}
+	let bindWire = MustOk(t, EncodeMessage(bindMsg))
+	let bindDec = MustOk(t, DecodeMessage(bindWire.AsSlice()))
+	t.Equal(bindDec.messageId, 1)
+	match bindDec.op {
+		.BindRequest(req) => {
+			t.Equal(req.version, 3)
+			t.Equal(req.name, "cn=admin,dc=example,dc=com")
+			match req.auth {
+				.Simple(got) => t.Equal(ListBytesToStr(got), "s3cr3t!")
+				_ => t.Fail("expected simple auth")
+			}
+		}
+		_ => t.Fail("expected BindRequest")
+	}
+	ZeroizeBytes(pw)
+	var pi: I64 = 0
+	for pi < pw.Len() {
+		t.Equal(pw[pi], 0u8)
+		pi += 1
+	}
+	// SASL PLAIN framing
+	let saslCreds = BuildSaslPlainCreds("", "alice", StrToBytes("pw"))
+	let saslMsg = LdapMessage{
+		messageId: 2
+		op: .BindRequest(BindRequest{ version: 3; name: ""; auth: .Sasl("PLAIN", saslCreds) })
+	}
+	let saslDec = MustOk(t, DecodeMessage(MustOk(t, EncodeMessage(saslMsg)).AsSlice()))
+	match saslDec.op {
+		.BindRequest(req) => match req.auth {
+			.Sasl(mech, c) => {
+				t.Equal(mech, "PLAIN")
+				t.Equal(c.Len(), 9) // \0alice\0pw
+			}
+			_ => t.Fail("expected SASL")
+		}
+		_ => t.Fail("expected BindRequest")
+	}
+	// SearchRequest -> SearchResultEntry -> SearchResultDone
+	let filter = MustOk(t, ParseFilter("(&(objectClass=person)(uid=alice*))"))
+	let sReq = LdapMessage{
+		messageId: 3
+		op: .SearchRequest(SearchRequest{
+			baseObject: "dc=example,dc=com"
+			scope: .WholeSubtree
+			derefAliases: .Never
+			sizeLimit: 100
+			timeLimit: 30
+			typesOnly: false
+			filter: filter
+			attributes: ["cn", "mail"]
+		})
+	}
+	let sDec = MustOk(t, DecodeMessage(MustOk(t, EncodeMessage(sReq)).AsSlice()))
+	match sDec.op {
+		.SearchRequest(r) => {
+			t.Equal(r.baseObject, "dc=example,dc=com")
+			t.Equal(r.sizeLimit, 100)
+			t.Equal(r.attributes.Len(), 2)
+		}
+		_ => t.Fail("expected SearchRequest")
+	}
+	let entryMsg = LdapMessage{
+		messageId: 3
+		op: .SearchResultEntry(LdapEntry{
+			dn: "uid=alice,dc=example,dc=com"
+			attributes: [
+				LdapAttribute.FromStrings("cn", ["Alice"]),
+				LdapAttribute.FromStrings("mail", ["alice@example.com"]),
+			]
+		})
+	}
+	let eDec = MustOk(t, DecodeMessage(MustOk(t, EncodeMessage(entryMsg)).AsSlice()))
+	match eDec.op {
+		.SearchResultEntry(e) => {
+			t.Equal(e.dn, "uid=alice,dc=example,dc=com")
+			match e.FirstString("mail") {
+				.Some(m) => t.Equal(m, "alice@example.com")
+				.None => t.Fail("missing mail attr")
+			}
+		}
+		_ => t.Fail("expected SearchResultEntry")
+	}
+	// StartTLS ExtendedRequest (OID 1.3.6.1.4.1.1466.20037)
+	let extReq = LdapMessage{
+		messageId: 4
+		op: .ExtendedRequest(ExtendedRequest{ requestName: OID_START_TLS })
+	}
+	let extDec = MustOk(t, DecodeMessage(MustOk(t, EncodeMessage(extReq)).AsSlice()))
+	match extDec.op {
+		.ExtendedRequest(er) => t.Equal(er.requestName, "1.3.6.1.4.1.1466.20037")
+		_ => t.Fail("expected ExtendedRequest")
+	}
+	// Modify / Add / Delete / Compare / Unbind round-trips
+	let modMsg = LdapMessage{
+		messageId: 5
+		op: .ModifyRequest(ModifyRequest{
+			object: "uid=alice,dc=example,dc=com"
+			changes: [LdapModification{ op: .Replace; attr: LdapAttribute.FromStrings("mail", ["a@b.c"]) }]
+		})
+	}
+	let modDec = MustOk(t, DecodeMessage(MustOk(t, EncodeMessage(modMsg)).AsSlice()))
+	match modDec.op {
+		.ModifyRequest(m) => t.Equal(m.changes.Len(), 1)
+		_ => t.Fail("expected ModifyRequest")
+	}
+	let cmpMsg = LdapMessage{
+		messageId: 6
+		op: .CompareRequest(CompareRequest{
+			entry: "uid=alice,dc=example,dc=com"
+			attribute: "uid"
+			assertionValue: StrToBytes("alice")
+		})
+	}
+	let cmpDec = MustOk(t, DecodeMessage(MustOk(t, EncodeMessage(cmpMsg)).AsSlice()))
+	match cmpDec.op {
+		.CompareRequest(c) => t.Equal(c.attribute, "uid")
+		_ => t.Fail("expected CompareRequest")
+	}
+	let delMsg = LdapMessage{ messageId: 7; op: .DeleteRequest("uid=bob,dc=example,dc=com") }
+	let delDec = MustOk(t, DecodeMessage(MustOk(t, EncodeMessage(delMsg)).AsSlice()))
+	match delDec.op {
+		.DeleteRequest(dn) => t.Equal(dn, "uid=bob,dc=example,dc=com")
+		_ => t.Fail("expected DeleteRequest")
+	}
+}
+
+@Test
+fun TestBerAntiBombCaps(t: ^testing.Test) {
+	// Oversized message cap
+	let smallLimits = LdapLimits{
+		maxMessageBytes: 16
+		maxDepth: 6
+		maxNodes: 32
+		maxFilterDepth: 4
+		maxFilterLen: 128
+		maxAttributes: 2
+		maxValuesPerAttr: 4
+		maxEntries: 10
+	}
+	let entry = LdapMessage{
+		messageId: 1
+		op: .SearchResultEntry(LdapEntry{
+			dn: "uid=alice,dc=example,dc=com"
+			attributes: [
+				LdapAttribute.FromStrings("a", ["1"]),
+				LdapAttribute.FromStrings("b", ["2"]),
+				LdapAttribute.FromStrings("c", ["3"]),
+			]
+		})
+	}
+	let wire = MustOk(t, EncodeMessage(entry))
+	match DecodeMessageWithLimits(wire.AsSlice(), smallLimits) {
+		.Err(e) => t.Equal(e.Kind(), LdapErrorKind.LimitExceeded)
+		.Ok(_) => t.Fail("expected LimitExceeded for maxMessageBytes")
+	}
+	// Attribute count bomb
+	var attrLimits = smallLimits
+	attrLimits.maxMessageBytes = 4096
+	match DecodeMessageWithLimits(wire.AsSlice(), attrLimits) {
+		.Err(e) => t.Equal(e.Kind(), LdapErrorKind.LimitExceeded)
+		.Ok(_) => t.Fail("expected LimitExceeded for maxAttributes")
+	}
+	// Indefinite-length BER forbidden by asn1 strict decoder
+	let indef: List[U8] = [0x30u8, 0x80u8, 0x02u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8]
+	match DecodeMessage(indef.AsSlice()) {
+		.Err(_) => {}
+		.Ok(_) => t.Fail("expected indefinite length rejection")
+	}
+}

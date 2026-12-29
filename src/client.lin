@@ -1,0 +1,300 @@
+//! TCP, LDAPS, and StartTLS LDAPv3 client transport (guarded by `BuildTarget.HAS_NET`).
+
+@file:When(BuildTarget.HAS_NET)
+
+import bytes
+import std.net
+import tls
+
+enum LdapConn {
+	Plain(net.TcpStream)
+	Tls(tls.TlsStream)
+}
+
+/// Reads exactly `count` bytes from an underlying TCP or TLS stream.
+fun ReadExactConn(var conn: LdapConn, count: I64) -> List[U8] ! LdapError {
+	let out = List[U8].WithCapacity(count)
+	for out.Len() < count {
+		let need = count - out.Len()
+		match conn {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				let chunk = List[U8].WithCapacity(need)
+				let n = match tcp.Read(chunk, need) {
+					.Ok(r) => r
+					.Err(e) => return .Err(LdapError.New(.IoError, e.ToString()))
+				}
+				if n <= 0 {
+					return .Err(LdapError.New(.IoError, "unexpected EOF reading LDAP message"))
+				}
+				bytes.AppendList(out, chunk)
+			}
+			.Tls(ts0) => {
+				var ts = ts0
+				let chunk = match ts.Read(need) {
+					.Ok(c) => c
+					.Err(e) => return .Err(LdapError.New(.TlsError, e))
+				}
+				if chunk.Len() == 0 {
+					return .Err(LdapError.New(.IoError, "unexpected EOF reading TLS LDAP message"))
+				}
+				bytes.AppendList(out, chunk)
+			}
+		}
+	}
+	.Ok(out)
+}
+
+/// Reads one length-delimited BER LDAPMessage frame from `conn` respecting `limits.maxMessageBytes`.
+pub fun ReadBerFrameFromTcp(var tcp: net.TcpStream, limits: LdapLimits) -> List[U8] ! LdapError {
+	var conn: LdapConn = .Plain(tcp)
+	ReadBerFrame(var conn, limits)
+}
+
+fun ReadBerFrame(var conn: LdapConn, limits: LdapLimits) -> List[U8] ! LdapError {
+	let hdr = try ReadExactConn(var conn, 2)
+	if hdr[0] != 0x30u8 {
+		return .Err(LdapError.New(.InvalidTag, "expected LDAPMessage SEQUENCE (0x30)"))
+	}
+	let frame = List[U8].WithCapacity(64)
+	frame.Push(hdr[0])
+	frame.Push(hdr[1])
+	let lb = hdr[1]
+	var bodyLen: I64 = 0
+	if (lb & 0x80u8) == 0u8 {
+		bodyLen = lb as I64
+	} else {
+		if lb == 0x80u8 || lb == 0xFFu8 {
+			return .Err(LdapError.New(.InvalidMessage, "invalid BER length octet"))
+		}
+		let numOctets = (lb & 0x7Fu8) as I64
+		if numOctets > 4 {
+			return .Err(LdapError.New(.LimitExceeded, "BER frame length exceeds cap"))
+		}
+		let lenBytes = try ReadExactConn(var conn, numOctets)
+		bytes.AppendList(frame, lenBytes)
+		var i: I64 = 0
+		for i < numOctets {
+			bodyLen = (bodyLen << 8) | (lenBytes[i] as I64)
+			i += 1
+		}
+	}
+	if bodyLen < 0 || frame.Len() + bodyLen > limits.maxMessageBytes {
+		return .Err(LdapError.New(.LimitExceeded, "LDAP frame exceeds maxMessageBytes"))
+	}
+	if bodyLen > 0 {
+		let body = try ReadExactConn(var conn, bodyLen)
+		bytes.AppendList(frame, body)
+	}
+	.Ok(frame)
+}
+
+fun WriteAllConn(var conn: LdapConn, data: List[U8]) -> Unit ! LdapError {
+	match conn {
+		.Plain(tcp0) => {
+			var tcp = tcp0
+			var sent: I64 = 0
+			for sent < data.Len() {
+				let rem = bytes.SliceBytes(data, sent, data.Len())
+				let n = match tcp.Write(rem.AsSlice()) {
+					.Ok(w) => w
+					.Err(e) => return .Err(LdapError.New(.IoError, e.ToString()))
+				}
+				if n <= 0 {
+					return .Err(LdapError.New(.IoError, "short write sending LDAP message"))
+				}
+				sent += n
+			}
+		}
+		.Tls(ts0) => {
+			var ts = ts0
+			match ts.WriteAll(data) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(LdapError.New(.TlsError, e))
+			}
+		}
+	}
+	.Ok(.())
+}
+
+/// Stateful LDAPv3 client supporting plaintext TCP, LDAPS (TLS 1.3), and StartTLS upgrade.
+pub struct LdapClient {
+	conn: LdapConn
+	nextId: I64
+	limits: LdapLimits
+	isTls: Bool
+}
+
+def LdapClient {
+	/// Connects to an LDAP server over plaintext TCP (e.g. `127.0.0.1:389`).
+	pub fun ConnectTcp(addr: net.SocketAddr) -> LdapClient ! LdapError {
+		let tcp = match net.TcpStream.Connect(addr) {
+			.Ok(s) => s
+			.Err(e) => return .Err(LdapError.New(.IoError, e.ToString()))
+		}
+		.Ok(LdapClient{
+			conn: .Plain(tcp)
+			nextId: 1
+			limits: LdapLimits.Default()
+			isTls: false
+		})
+	}
+
+	/// Connects directly over LDAPS (TLS 1.3) using `tls.TlsClient.Connect`.
+	pub fun ConnectTls(host: String, port: I64, tlsConfig: tls.TlsClientConfig) -> LdapClient ! LdapError {
+		let stream = match tls.TlsClient.Connect(host, port, tlsConfig) {
+			.Ok(s) => s
+			.Err(e) => return .Err(LdapError.New(.TlsError, e))
+		}
+		.Ok(LdapClient{
+			conn: .Tls(stream)
+			nextId: 1
+			limits: LdapLimits.Default()
+			isTls: true
+		})
+	}
+
+	/// Returns `true` when the transport is encrypted with TLS.
+	pub fun IsTls(self) -> Bool {
+		self.isTls
+	}
+
+	/// Sends StartTLS ExtendedRequest (`1.3.6.1.4.1.1466.20037`) and upgrades TCP to TLS 1.3.
+	pub fun StartTls(var self, serverName: String, tlsConfig: tls.TlsClientConfig) -> Unit ! LdapError {
+		if self.isTls {
+			return .Ok(.())
+		}
+		let resp = try self.SendAndRecv(.ExtendedRequest(ExtendedRequest{ requestName: OID_START_TLS }))
+		match resp.op {
+			.ExtendedResponse(er) => {
+				if !er.result.IsSuccess() {
+					return .Err(LdapError.Result(er.result.resultCode, er.result.diagnosticMessage))
+				}
+			}
+			_ => return .Err(LdapError.New(.UnexpectedResponse, "expected ExtendedResponse for StartTLS"))
+		}
+		match self.conn {
+			.Plain(tcp) => {
+				let ts = match tls.TlsClient.Handshake(tcp, serverName, tlsConfig) {
+					.Ok(s) => s
+					.Err(e) => return .Err(LdapError.New(.TlsError, e))
+				}
+				self.conn = .Tls(ts)
+				self.isTls = true
+				.Ok(.())
+			}
+			.Tls(_) => .Ok(.())
+		}
+	}
+
+	/// Performs Simple Bind and zeroizes the password copy via `defer`.
+	pub fun BindSimple(var self, dn: String, password: String) -> LdapResult ! LdapError {
+		let pwBytes = StrToBytes(password)
+		defer ZeroizeBytes(pwBytes)
+		let resp = try self.SendAndRecv(.BindRequest(BindRequest{ version: 3; name: dn; auth: .Simple(pwBytes) }))
+		match resp.op {
+			.BindResponse(br) => {
+				if !br.result.IsSuccess() {
+					return .Err(LdapError.Result(br.result.resultCode, br.result.diagnosticMessage))
+				}
+				.Ok(br.result)
+			}
+			_ => .Err(LdapError.New(.UnexpectedResponse, "expected BindResponse"))
+		}
+	}
+
+	/// Performs SASL PLAIN Bind and zeroizes credential bytes via `defer`.
+	pub fun BindSaslPlain(var self, authzid: String, authcid: String, password: String) -> LdapResult ! LdapError {
+		let pwBytes = StrToBytes(password)
+		defer ZeroizeBytes(pwBytes)
+		let creds = BuildSaslPlainCreds(authzid, authcid, pwBytes)
+		defer ZeroizeBytes(creds)
+		let resp = try self.SendAndRecv(.BindRequest(BindRequest{ version: 3; name: ""; auth: .Sasl("PLAIN", creds) }))
+		match resp.op {
+			.BindResponse(br) => {
+				if !br.result.IsSuccess() {
+					return .Err(LdapError.Result(br.result.resultCode, br.result.diagnosticMessage))
+				}
+				.Ok(br.result)
+			}
+			_ => .Err(LdapError.New(.UnexpectedResponse, "expected BindResponse"))
+		}
+	}
+
+	/// Performs SASL EXTERNAL Bind (e.g. client certificate auth over mTLS).
+	pub fun BindSaslExternal(var self, authzid: String) -> LdapResult ! LdapError {
+		let resp = try self.SendAndRecv(.BindRequest(BindRequest{ version: 3; name: ""; auth: .Sasl("EXTERNAL", StrToBytes(authzid)) }))
+		match resp.op {
+			.BindResponse(br) => {
+				if !br.result.IsSuccess() {
+					return .Err(LdapError.Result(br.result.resultCode, br.result.diagnosticMessage))
+				}
+				.Ok(br.result)
+			}
+			_ => .Err(LdapError.New(.UnexpectedResponse, "expected BindResponse"))
+		}
+	}
+
+	/// Executes an LDAP search and returns matching entries capped by `self.limits.maxEntries`.
+	pub fun Search(var self, req: SearchRequest) -> List[LdapEntry] ! LdapError {
+		let msgId = self.AllocId()
+		let wire = try EncodeMessage(LdapMessage{ messageId: msgId; op: .SearchRequest(req) })
+		try WriteAllConn(var self.conn, wire)
+		let entries: List[LdapEntry] = []
+		for {
+			let frame = try ReadBerFrame(var self.conn, self.limits)
+			let msg = try DecodeMessageWithLimits(frame.AsSlice(), self.limits)
+			match msg.op {
+				.SearchResultEntry(e) => {
+					if entries.Len() >= self.limits.maxEntries {
+						return .Err(LdapError.New(.LimitExceeded, "search exceeded maxEntries"))
+					}
+					entries.Push(e)
+				}
+				.SearchResultDone(res) => {
+					if !res.IsSuccess() {
+						return .Err(LdapError.Result(res.resultCode, res.diagnosticMessage))
+					}
+					return .Ok(entries)
+				}
+				_ => return .Err(LdapError.New(.UnexpectedResponse, "unexpected message during search"))
+			}
+		}
+		.Ok(entries)
+	}
+
+	/// Sends `UnbindRequest` and closes the underlying transport.
+	pub fun Close(var self) {
+		let msgId = self.AllocId()
+		match EncodeMessage(LdapMessage{ messageId: msgId; op: .UnbindRequest }) {
+			.Ok(wire) => {
+				_ = WriteAllConn(var self.conn, wire)
+			}
+			.Err(_) => {}
+		}
+		match self.conn {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				tcp.Close()
+			}
+			.Tls(ts0) => {
+				var ts = ts0
+				ts.Close()
+			}
+		}
+	}
+
+	fun AllocId(var self) -> I64 {
+		let id = self.nextId
+		self.nextId += 1
+		id
+	}
+
+	fun SendAndRecv(var self, op: LdapOp) -> LdapMessage ! LdapError {
+		let msgId = self.AllocId()
+		let wire = try EncodeMessage(LdapMessage{ messageId: msgId; op: op })
+		try WriteAllConn(var self.conn, wire)
+		let frame = try ReadBerFrame(var self.conn, self.limits)
+		DecodeMessageWithLimits(frame.AsSlice(), self.limits)
+	}
+}

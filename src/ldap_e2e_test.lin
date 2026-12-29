@@ -1,0 +1,122 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.net
+import std.testing
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestLoopbackMockLdapBindSearchUnbind(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("bind failed: ${e.ToString()}")
+			return
+		}
+	}
+	defer listener.Close()
+	let port = listener.Port() as U16
+	let server = spawn {
+		var conn = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return
+		}
+		defer conn.Close()
+		let limits = LdapLimits.Default()
+		let bindFrame = match ReadBerFrameFromTcp(var conn, limits) {
+			// 1. BindRequest -> BindResponse(Success)
+			.Ok(f) => f
+			.Err(_) => return
+		}
+		let bindMsg = match DecodeMessageWithLimits(bindFrame.AsSlice(), limits) {
+			.Ok(m) => m
+			.Err(_) => return
+		}
+		let bindResp = LdapMessage{
+			messageId: bindMsg.messageId
+			op: .BindResponse(BindResponse{ result: LdapResult.Ok() })
+		}
+		match EncodeMessage(bindResp) {
+			.Ok(w) => {
+				_ = conn.Write(w.AsSlice())
+			}
+			.Err(_) => return
+		}
+		let sFrame = match ReadBerFrameFromTcp(var conn, limits) {
+			// 2. SearchRequest -> 1 Entry + SearchResultDone
+			.Ok(f) => f
+			.Err(_) => return
+		}
+		let sMsg = match DecodeMessageWithLimits(sFrame.AsSlice(), limits) {
+			.Ok(m) => m
+			.Err(_) => return
+		}
+		let entry = LdapMessage{
+			messageId: sMsg.messageId
+			op: .SearchResultEntry(LdapEntry{
+				dn: "uid=alice,ou=people,dc=example,dc=com"
+				attributes: [
+					LdapAttribute.FromStrings("uid", ["alice"]),
+					LdapAttribute.FromStrings("cn", ["Alice Doe"]),
+				]
+			})
+		}
+		match EncodeMessage(entry) {
+			.Ok(w) => {
+				_ = conn.Write(w.AsSlice())
+			}
+			.Err(_) => return
+		}
+		let done = LdapMessage{ messageId: sMsg.messageId; op: .SearchResultDone(LdapResult.Ok()) }
+		match EncodeMessage(done) {
+			.Ok(w) => {
+				_ = conn.Write(w.AsSlice())
+			}
+			.Err(_) => return
+		}
+		_ = ReadBerFrameFromTcp(var conn, limits)
+	}
+	// 3. UnbindRequest
+	var client = match LdapClient.ConnectTcp(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: ${e.ToString()}")
+			server.Join()
+			return
+		}
+	}
+	match client.BindSimple("cn=admin,dc=example,dc=com", "secret") {
+		.Ok(r) => t.Assert(r.IsSuccess())
+		.Err(e) => t.Fail("bind failed: ${e.ToString()}")
+	}
+	let filter = match ParseFilter("(uid=${EscapeFilterValue("alice")})") {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("filter failed: ${e.ToString()}")
+			client.Close()
+			server.Join()
+			return
+		}
+	}
+	let entries = match client.Search(SearchRequest{
+		baseObject: "dc=example,dc=com"
+		scope: .WholeSubtree
+		filter: filter
+		attributes: ["uid", "cn"]
+	}) {
+		.Ok(es) => es
+		.Err(e) => {
+			t.Fail("search failed: ${e.ToString()}")
+			client.Close()
+			server.Join()
+			return
+		}
+	}
+	t.Equal(entries.Len(), 1)
+	t.Equal(entries[0].dn, "uid=alice,ou=people,dc=example,dc=com")
+	match entries[0].FirstString("cn") {
+		.Some(cn) => t.Equal(cn, "Alice Doe")
+		.None => t.Fail("missing cn")
+	}
+	client.Close()
+	server.Join()
+}

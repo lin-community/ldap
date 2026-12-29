@@ -1,0 +1,346 @@
+//! RFC 4511 LDAPv3 protocol types, tags, result codes, limits, and memory zeroization helper.
+
+import bytes
+
+fun StrToBytes(s: String) -> List[U8] {
+	bytes.FromStringBytes(s)
+}
+
+fun ListBytesToStr(data: List[U8]) -> String {
+	bytes.ToStringBytes(data)
+}
+
+fun SliceBytesToStr(data: Slice[U8]) -> String {
+	let tmp = List[U8].WithCapacity(data.Len())
+	bytes.AppendSlice(tmp, data)
+	bytes.ToStringBytes(tmp)
+}
+
+/// RFC 4511 / RFC 4513 StartTLS Extended Operation OID.
+pub const OID_START_TLS: String = "1.3.6.1.4.1.1466.20037"
+
+/// Universal ENUMERATED tag (`0x0A`).
+pub const TAG_ENUMERATED: U8 = 0x0Au8
+
+// RFC 4511 Application protocolOp tags.
+pub const TAG_BIND_REQUEST: U8 = 0x60u8
+pub const TAG_BIND_RESPONSE: U8 = 0x61u8
+pub const TAG_UNBIND_REQUEST: U8 = 0x42u8
+pub const TAG_SEARCH_REQUEST: U8 = 0x63u8
+pub const TAG_SEARCH_RESULT_ENTRY: U8 = 0x64u8
+pub const TAG_SEARCH_RESULT_DONE: U8 = 0x65u8
+pub const TAG_MODIFY_REQUEST: U8 = 0x66u8
+pub const TAG_MODIFY_RESPONSE: U8 = 0x67u8
+pub const TAG_ADD_REQUEST: U8 = 0x68u8
+pub const TAG_ADD_RESPONSE: U8 = 0x69u8
+pub const TAG_DEL_REQUEST: U8 = 0x4Au8
+pub const TAG_DEL_RESPONSE: U8 = 0x6Bu8
+pub const TAG_COMPARE_REQUEST: U8 = 0x6Eu8
+pub const TAG_COMPARE_RESPONSE: U8 = 0x6Fu8
+pub const TAG_EXTENDED_REQUEST: U8 = 0x77u8
+pub const TAG_EXTENDED_RESPONSE: U8 = 0x78u8
+
+// Common RFC 4511 result codes.
+pub const RESULT_SUCCESS: I64 = 0
+pub const RESULT_OPERATIONS_ERROR: I64 = 1
+pub const RESULT_PROTOCOL_ERROR: I64 = 2
+pub const RESULT_TIME_LIMIT_EXCEEDED: I64 = 3
+pub const RESULT_SIZE_LIMIT_EXCEEDED: I64 = 4
+pub const RESULT_COMPARE_FALSE: I64 = 5
+pub const RESULT_COMPARE_TRUE: I64 = 6
+pub const RESULT_AUTH_METHOD_NOT_SUPPORTED: I64 = 7
+pub const RESULT_NO_SUCH_OBJECT: I64 = 32
+pub const RESULT_INVALID_CREDENTIALS: I64 = 49
+pub const RESULT_INSUFFICIENT_ACCESS_RIGHTS: I64 = 50
+pub const RESULT_ENTRY_ALREADY_EXISTS: I64 = 68
+
+/// Security and anti-bomb resource limits enforced by the BER codec and filter parser.
+pub struct LdapLimits {
+	pub maxMessageBytes: I64 = 1048576
+	pub maxDepth: I64 = 32
+	pub maxNodes: I64 = 16384
+	pub maxFilterDepth: I64 = 32
+	pub maxFilterLen: I64 = 16384
+	pub maxAttributes: I64 = 512
+	pub maxValuesPerAttr: I64 = 1024
+	pub maxEntries: I64 = 10000
+}
+
+def LdapLimits {
+	pub fun Default() -> LdapLimits {
+		LdapLimits{}
+	}
+
+	pub fun Validate(self) -> Unit ! LdapError {
+		if self.maxMessageBytes <= 0 || self.maxDepth <= 0 || self.maxNodes <= 0 ||
+				self.maxFilterDepth <= 0 || self.maxFilterLen <= 0 || self.maxAttributes <= 0 ||
+				self.maxValuesPerAttr <= 0 || self.maxEntries <= 0 {
+			return .Err(LdapError.New(.LimitExceeded, "LDAP limits must all be positive"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Overwrites every byte in `buf` with `0u8`. Call with `defer` on password/credential buffers.
+pub fun ZeroizeBytes(buf: List[U8]) {
+	var i: I64 = 0
+	for i < buf.Len() {
+		buf[i] = 0u8
+		i += 1
+	}
+}
+
+/// Search scope (RFC 4511 Section 4.5.1.2).
+pub enum SearchScope {
+	BaseObject
+	SingleLevel
+	WholeSubtree
+}
+
+def SearchScope {
+	pub fun ToCode(self) -> I64 {
+		match self {
+			.BaseObject => 0
+			.SingleLevel => 1
+			.WholeSubtree => 2
+		}
+	}
+
+	pub fun FromCode(code: I64) -> SearchScope ! LdapError {
+		match code {
+			0 => .Ok(.BaseObject)
+			1 => .Ok(.SingleLevel)
+			2 => .Ok(.WholeSubtree)
+			_ => .Err(LdapError.New(.InvalidMessage, "invalid search scope: ${code}"))
+		}
+	}
+}
+
+/// Alias dereferencing policy (RFC 4511 Section 4.5.1.3).
+pub enum DerefAliases {
+	Never
+	InSearching
+	FindingBaseObj
+	Always
+}
+
+def DerefAliases {
+	pub fun ToCode(self) -> I64 {
+		match self {
+			.Never => 0
+			.InSearching => 1
+			.FindingBaseObj => 2
+			.Always => 3
+		}
+	}
+
+	pub fun FromCode(code: I64) -> DerefAliases ! LdapError {
+		match code {
+			0 => .Ok(.Never)
+			1 => .Ok(.InSearching)
+			2 => .Ok(.FindingBaseObj)
+			3 => .Ok(.Always)
+			_ => .Err(LdapError.New(.InvalidMessage, "invalid derefAliases value: ${code}"))
+		}
+	}
+}
+
+/// Modification operation kind (RFC 4511 Section 4.6).
+pub enum ModifyOpKind {
+	Add
+	Delete
+	Replace
+}
+
+def ModifyOpKind {
+	pub fun ToCode(self) -> I64 {
+		match self {
+			.Add => 0
+			.Delete => 1
+			.Replace => 2
+		}
+	}
+
+	pub fun FromCode(code: I64) -> ModifyOpKind ! LdapError {
+		match code {
+			0 => .Ok(.Add)
+			1 => .Ok(.Delete)
+			2 => .Ok(.Replace)
+			_ => .Err(LdapError.New(.InvalidMessage, "invalid modify operation: ${code}"))
+		}
+	}
+}
+
+/// LDAP attribute containing a type name and raw octet-string values.
+pub struct LdapAttribute {
+	pub name: String
+	pub values: List[List[U8]]
+}
+
+def LdapAttribute {
+	pub fun FromStrings(name: String, values: List[String]) -> LdapAttribute {
+		let out = List[List[U8]].WithCapacity(values.Len())
+		var i: I64 = 0
+		for i < values.Len() {
+			out.Push(StrToBytes(values[i]))
+			i += 1
+		}
+		LdapAttribute{ name: name; values: out }
+	}
+
+	pub fun ValuesAsStrings(self) -> List[String] {
+		let out = List[String].WithCapacity(self.values.Len())
+		var i: I64 = 0
+		for i < self.values.Len() {
+			out.Push(ListBytesToStr(self.values[i]))
+			i += 1
+		}
+		out
+	}
+}
+
+/// Single modification change in a `ModifyRequest`.
+pub struct LdapModification {
+	pub op: ModifyOpKind
+	pub attr: LdapAttribute
+}
+
+/// Authentication choice for `BindRequest`.
+pub enum BindAuth {
+	Simple(List[U8])
+	Sasl(String, List[U8])
+}
+
+/// Standard `LDAPResult` payload shared by response operations.
+pub struct LdapResult {
+	pub resultCode: I64
+	pub matchedDn: String
+	pub diagnosticMessage: String
+}
+
+def LdapResult {
+	pub fun Ok() -> LdapResult {
+		LdapResult{ resultCode: RESULT_SUCCESS; matchedDn: ""; diagnosticMessage: "" }
+	}
+
+	pub fun IsSuccess(self) -> Bool {
+		self.resultCode == RESULT_SUCCESS
+	}
+}
+
+/// LDAP directory entry returned in `SearchResultEntry`.
+pub struct LdapEntry {
+	pub dn: String
+	pub attributes: List[LdapAttribute]
+}
+
+def LdapEntry {
+	pub fun FirstString(self, attrName: String) -> ?String {
+		var i: I64 = 0
+		for i < self.attributes.Len() {
+			if self.attributes[i].name == attrName && self.attributes[i].values.Len() > 0 {
+				return .Some(ListBytesToStr(self.attributes[i].values[0]))
+			}
+			i += 1
+		}
+		.None
+	}
+}
+
+/// Substring components of an RFC 4515 substring filter.
+pub struct SubstringFilter {
+	pub attribute: String
+	pub initial: ?List[U8] = .None
+	pub any: List[List[U8]] = []
+	pub finalVal: ?List[U8] = .None
+}
+
+/// Recursive RFC 4515 / RFC 4511 LDAP search filter AST (heap-indirect via `List`).
+pub enum LdapFilter {
+	And(List[LdapFilter])
+	Or(List[LdapFilter])
+	Not(List[LdapFilter])
+	Equality(String, List[U8])
+	Substrings(SubstringFilter)
+	GreaterOrEqual(String, List[U8])
+	LessOrEqual(String, List[U8])
+	Present(String)
+	ApproxMatch(String, List[U8])
+}
+
+/// `BindRequest` payload.
+pub struct BindRequest {
+	pub version: I64 = 3
+	pub name: String
+	pub auth: BindAuth
+}
+
+/// `BindResponse` payload.
+pub struct BindResponse {
+	pub result: LdapResult
+	pub serverSaslCreds: ?List[U8] = .None
+}
+
+/// `SearchRequest` payload.
+pub struct SearchRequest {
+	pub baseObject: String
+	pub scope: SearchScope = .WholeSubtree
+	pub derefAliases: DerefAliases = .Never
+	pub sizeLimit: I64 = 0
+	pub timeLimit: I64 = 0
+	pub typesOnly: Bool = false
+	pub filter: LdapFilter
+	pub attributes: List[String] = []
+}
+
+/// `ModifyRequest` payload.
+pub struct ModifyRequest {
+	pub object: String
+	pub changes: List[LdapModification]
+}
+
+/// `CompareRequest` payload.
+pub struct CompareRequest {
+	pub entry: String
+	pub attribute: String
+	pub assertionValue: List[U8]
+}
+
+/// `ExtendedRequest` payload (e.g. StartTLS `1.3.6.1.4.1.1466.20037`).
+pub struct ExtendedRequest {
+	pub requestName: String
+	pub requestValue: ?List[U8] = .None
+}
+
+/// `ExtendedResponse` payload.
+pub struct ExtendedResponse {
+	pub result: LdapResult
+	pub responseName: ?String = .None
+	pub responseValue: ?List[U8] = .None
+}
+
+/// Protocol operation carried inside an `LdapMessage` envelope.
+pub enum LdapOp {
+	BindRequest(BindRequest)
+	BindResponse(BindResponse)
+	UnbindRequest
+	SearchRequest(SearchRequest)
+	SearchResultEntry(LdapEntry)
+	SearchResultDone(LdapResult)
+	ModifyRequest(ModifyRequest)
+	ModifyResponse(LdapResult)
+	AddRequest(LdapEntry)
+	AddResponse(LdapResult)
+	DeleteRequest(String)
+	DeleteResponse(LdapResult)
+	CompareRequest(CompareRequest)
+	CompareResponse(LdapResult)
+	ExtendedRequest(ExtendedRequest)
+	ExtendedResponse(ExtendedResponse)
+}
+
+/// Top-level RFC 4511 `LDAPMessage` envelope.
+pub struct LdapMessage {
+	pub messageId: I64
+	pub op: LdapOp
+}
