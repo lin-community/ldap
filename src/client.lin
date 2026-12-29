@@ -244,6 +244,9 @@ def LdapClient {
 		for {
 			let frame = try ReadBerFrame(var self.conn, self.limits)
 			let msg = try DecodeMessageWithLimits(frame.AsSlice(), self.limits)
+			if msg.messageId != msgId {
+				return .Err(LdapError.New(.UnexpectedResponse, "mismatched LDAP messageID in search response"))
+			}
 			match msg.op {
 				.SearchResultEntry(e) => {
 					if entries.Len() >= self.limits.maxEntries {
@@ -293,8 +296,21 @@ def LdapClient {
 	fun SendAndRecv(var self, op: LdapOp) -> LdapMessage ! LdapError {
 		let msgId = self.AllocId()
 		let wire = try EncodeMessage(LdapMessage{ messageId: msgId; op: op })
+		let isSensitive = match op {
+			.BindRequest(_) => true
+			_ => false
+		}
+		defer {
+			if isSensitive {
+				ZeroizeBytes(wire)
+			}
+		}
 		try WriteAllConn(var self.conn, wire)
 		let frame = try ReadBerFrame(var self.conn, self.limits)
-		DecodeMessageWithLimits(frame.AsSlice(), self.limits)
+		let resp = try DecodeMessageWithLimits(frame.AsSlice(), self.limits)
+		if resp.messageId != msgId {
+			return .Err(LdapError.New(.UnexpectedResponse, "mismatched LDAP messageID in response"))
+		}
+		.Ok(resp)
 	}
 }

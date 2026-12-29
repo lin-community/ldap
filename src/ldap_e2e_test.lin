@@ -120,3 +120,70 @@ fun TestLoopbackMockLdapBindSearchUnbind(t: ^testing.Test) {
 	client.Close()
 	server.Join()
 }
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestLoopbackMalformedBerFramesAndMessageIdMismatch(t: ^testing.Test) {
+	// 1. Wrong initial tag (!= 0x30), indefinite length (0x80), >4 length octets (0x85), oversized body
+	let badFrames: List[List[U8]] = [
+		[0x04u8, 0x01u8, 0x00u8],
+		[0x30u8, 0x80u8, 0x00u8, 0x00u8],
+		[0x30u8, 0xFFu8, 0x00u8],
+		[0x30u8, 0x85u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8],
+		[0x30u8, 0x20u8],
+	]
+	var tinyLimits = LdapLimits.Default()
+	tinyLimits.maxMessageBytes = 16
+
+	var bi: I64 = 0
+	for bi < badFrames.Len() {
+		let payload = badFrames[bi]
+		var listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+		let port = listener.Port() as U16
+		let srv = spawn {
+			var conn = match listener.Accept() {
+				.Ok(s) => s
+				.Err(_) => return
+			}
+			defer conn.Close()
+			_ = conn.Write(payload.AsSlice())
+		}
+		var cli = t.AssertOk(net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)))
+		_ = t.AssertErr(ReadBerFrameFromTcp(var cli, tinyLimits))
+		cli.Close()
+		srv.Join()
+		listener.Close()
+		bi += 1
+	}
+
+	// 2. Mismatched messageID on BindResponse is rejected by LdapClient
+	var listener2 = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	defer listener2.Close()
+	let port2 = listener2.Port() as U16
+	let srv2 = spawn {
+		var conn = match listener2.Accept() {
+			.Ok(s) => s
+			.Err(_) => return
+		}
+		defer conn.Close()
+		let limits = LdapLimits.Default()
+		_ = ReadBerFrameFromTcp(var conn, limits)
+		let wrongIdResp = LdapMessage{
+			messageId: 999
+			op: .BindResponse(BindResponse{ result: LdapResult.Ok() })
+		}
+		match EncodeMessage(wrongIdResp) {
+			.Ok(w) => {
+				_ = conn.Write(w.AsSlice())
+			}
+			.Err(_) => {}
+		}
+	}
+	var client = t.AssertOk(LdapClient.ConnectTcp(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port2)))
+	match client.BindSimple("cn=admin,dc=example,dc=com", "secret") {
+		.Err(e) => t.Equal(e.Kind(), LdapErrorKind.UnexpectedResponse)
+		.Ok(_) => t.Fail("expected UnexpectedResponse on mismatched LDAP messageID")
+	}
+	client.Close()
+	srv2.Join()
+}

@@ -256,3 +256,150 @@ fun TestBerAntiBombCaps(t: ^testing.Test) {
 		.Ok(_) => t.Fail("expected indefinite length rejection")
 	}
 }
+
+@Test
+fun TestMalformedBerMessagesFailClosed(t: ^testing.Test) {
+	// 1. Empty slice
+	let empty: List[U8] = []
+	match DecodeMessage(empty.AsSlice()) {
+		.Err(e) => t.Equal(e.Kind(), LdapErrorKind.InvalidMessage)
+		.Ok(_) => t.Fail("expected InvalidMessage on empty BER buffer")
+	}
+
+	// 2. Non-SEQUENCE root (INTEGER 1)
+	let nonSeq: List[U8] = [0x02u8, 0x01u8, 0x01u8]
+	match DecodeMessage(nonSeq.AsSlice()) {
+		.Err(e) => t.Equal(e.Kind(), LdapErrorKind.InvalidTag)
+		.Ok(_) => t.Fail("expected InvalidTag on non-SEQUENCE root")
+	}
+
+	// 3. SEQUENCE with only messageID (missing protocolOp)
+	let missingOp: List[U8] = [0x30u8, 0x03u8, 0x02u8, 0x01u8, 0x01u8]
+	match DecodeMessage(missingOp.AsSlice()) {
+		.Err(e) => t.Equal(e.Kind(), LdapErrorKind.InvalidMessage)
+		.Ok(_) => t.Fail("expected InvalidMessage when protocolOp missing")
+	}
+
+	// 4. Unsupported protocolOp tag (0x7F -> invalid / 0x69? use 0x70 unknown application tag)
+	let badOp: List[U8] = [0x30u8, 0x05u8, 0x02u8, 0x01u8, 0x01u8, 0x70u8, 0x00u8]
+	match DecodeMessage(badOp.AsSlice()) {
+		.Err(e) => t.Equal(e.Kind(), LdapErrorKind.InvalidTag)
+		.Ok(_) => t.Fail("expected InvalidTag for unknown protocolOp tag")
+	}
+
+	// 5. Truncated BindRequest (missing auth field)
+	let shortBind: List[U8] = [
+		0x30u8, 0x0Au8, 0x02u8, 0x01u8, 0x01u8, 0x60u8, 0x05u8, 0x02u8, 0x01u8, 0x03u8, 0x04u8,
+		0x00u8,
+	]
+	match DecodeMessage(shortBind.AsSlice()) {
+		.Err(e) => t.Equal(e.Kind(), LdapErrorKind.InvalidMessage)
+		.Ok(_) => t.Fail("expected InvalidMessage for truncated BindRequest")
+	}
+
+	// 6. BindRequest with unsupported auth tag (0x81)
+	let badAuth: List[U8] = [
+		0x30u8, 0x0Cu8, 0x02u8, 0x01u8, 0x01u8, 0x60u8, 0x07u8, 0x02u8, 0x01u8, 0x03u8, 0x04u8,
+		0x00u8, 0x81u8, 0x00u8,
+	]
+	match DecodeMessage(badAuth.AsSlice()) {
+		.Err(e) => t.Equal(e.Kind(), LdapErrorKind.InvalidTag)
+		.Ok(_) => t.Fail("expected InvalidTag for unsupported BindRequest auth tag")
+	}
+
+	// 7. Non-positive LdapLimits rejected
+	var badLimits = LdapLimits.Default()
+	badLimits.maxMessageBytes = 0
+	match DecodeMessageWithLimits(nonSeq.AsSlice(), badLimits) {
+		.Err(e) => t.Equal(e.Kind(), LdapErrorKind.LimitExceeded)
+		.Ok(_) => t.Fail("expected LimitExceeded for zero maxMessageBytes")
+	}
+
+	// 8. Malformed NOT filter arity in EncodeFilterBer
+	match EncodeFilterBer(.Not([]), 0, 16) {
+		.Err(e) => t.Equal(e.Kind(), LdapErrorKind.InvalidFilter)
+		.Ok(_) => t.Fail("expected InvalidFilter for empty NOT filter")
+	}
+	match EncodeFilterBer(.Present("cn"), 17, 16) {
+		.Err(e) => t.Equal(e.Kind(), LdapErrorKind.LimitExceeded)
+		.Ok(_) => t.Fail("expected LimitExceeded when depth > maxDepth")
+	}
+}
+
+@Test
+fun TestMalformedRfc4515FiltersFailClosed(t: ^testing.Test) {
+	let badFilters = [
+		"", "uid=alice", "(uid=alice", "(uid=alice)extra", "()", "(=alice)", "(uid=bad\\ZZhex)",
+		"(uid=bad\\2)", "(&)", "(|)", "(!(a=1)(b=2))", "(a>1)", "(a<1)",
+	]
+	var i: I64 = 0
+	for i < badFilters.Len() {
+		match ParseFilter(badFilters[i]) {
+			.Err(_) => {}
+			.Ok(_) => t.Fail("expected ParseFilter failure for: ${badFilters[i]}")
+		}
+		i += 1
+	}
+
+	// Oversized filter length rejected
+	var tinyLim = LdapLimits.Default()
+	tinyLim.maxFilterLen = 8
+	match ParseFilterWithLimits("(uid=longusername)", tinyLim) {
+		.Err(e) => t.Equal(e.Kind(), LdapErrorKind.LimitExceeded)
+		.Ok(_) => t.Fail("expected LimitExceeded for filter > maxFilterLen")
+	}
+
+	// Enum FromCode out-of-range checks
+	_ = t.AssertErr(SearchScope.FromCode(99))
+	_ = t.AssertErr(DerefAliases.FromCode(-1))
+	_ = t.AssertErr(ModifyOpKind.FromCode(7))
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentCodecAndFilterRaceSafety(t: ^testing.Test) {
+	let handles: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		let h = spawn {
+			var iter: I64 = 0
+			for iter < 40 {
+				let rawFilter = "(&(objectClass=person)(uid=${EscapeFilterValue("user-${wid}-${iter}")}))"
+				let f = match ParseFilter(rawFilter) {
+					.Ok(v) => v
+					.Err(_) => return false
+				}
+				let req = LdapMessage{
+					messageId: wid * 100 + iter + 1
+					op: .SearchRequest(SearchRequest{
+						baseObject: "dc=example,dc=com"
+						scope: .WholeSubtree
+						filter: f
+						attributes: ["uid", "cn"]
+					})
+				}
+				let wire = match EncodeMessage(req) {
+					.Ok(b) => b
+					.Err(_) => return false
+				}
+				let dec = match DecodeMessage(wire.AsSlice()) {
+					.Ok(m) => m
+					.Err(_) => return false
+				}
+				if dec.messageId != req.messageId {
+					return false
+				}
+				iter += 1
+			}
+			true
+		}
+		handles.Push(h)
+		w += 1
+	}
+	var i: I64 = 0
+	for i < handles.Len() {
+		t.Assert(handles[i].Join())
+		i += 1
+	}
+}
