@@ -1,7 +1,7 @@
 [package]
 name = "ldap"
 version = "0.1.0"
-lin = ">=0.22.0"
+lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin LDAPv3 client and Sans-IO RFC 4511/4515 codec reusing asn1 and tls, with StartTLS, SASL PLAIN/EXTERNAL, strict filter/DN escaping, BER anti-bomb caps, and password zeroization."
 description_zh = "纯 Lin LDAPv3 客户端与 Sans-IO RFC 4511/4515 编解码库，复用 asn1 与 tls，支持 StartTLS、SASL PLAIN/EXTERNAL、严格过滤器/DN 转义、BER 防炸弹限额与口令内存清零。"
