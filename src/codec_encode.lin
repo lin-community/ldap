@@ -1,0 +1,241 @@
+//! Sans-IO RFC 4511 LDAPv3 `LDAPMessage` single-allocation BER encoder.
+
+import bytes
+
+@Inline
+fun BeginEnvelope(messageId: I64, msgIdLen: I64, opTag: U8, opBodyLen: I64) -> List[U8] {
+	let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
+	let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+	AppendBerHeader(out, 0x30u8, envBodyLen)
+	AppendBerIntWithTag(out, 0x02u8, messageId)
+	AppendBerHeader(out, opTag, opBodyLen)
+	out
+}
+
+@Inline
+fun EncodeLdapResultOp(messageId: I64, msgIdLen: I64, opTag: U8, res: LdapResult) -> List[U8] {
+	let out = BeginEnvelope(messageId, msgIdLen, opTag, LdapResultBodySize(res))
+	AppendLdapResultBody(out, res)
+	out
+}
+
+fun EncodeEntryOp(messageId: I64, msgIdLen: I64, opTag: U8, entry: LdapEntry) -> List[U8] {
+	let attrs = entry.attributes.AsSlice()
+	let nAttrs = attrs.Len()
+	var valsLens = Array[I64, 16].Zero()
+	var attrsBodyLen: I64 = 0
+	var i: I64 = 0
+	for i < nAttrs {
+		let vl = AttributeValsSize(attrs[i])
+		if i < 16 {
+			valsLens[i] = vl
+		}
+		attrsBodyLen += BerTlvSize(BerTlvSize(attrs[i].name.Len()) + BerTlvSize(vl))
+		i += 1
+	}
+	let opBodyLen = BerTlvSize(entry.dn.Len()) + BerTlvSize(attrsBodyLen)
+	let out = BeginEnvelope(messageId, msgIdLen, opTag, opBodyLen)
+	AppendBerOctetSlice(out, entry.dn.Bytes())
+	AppendBerHeader(out, 0x30u8, attrsBodyLen)
+	i = 0
+	for i < nAttrs {
+		if i < 16 {
+			AppendAttributeWithValsLen(out, attrs[i], valsLens[i])
+		} else {
+			AppendAttribute(out, attrs[i])
+		}
+		i += 1
+	}
+	out
+}
+
+fun EncodeSearchRequest(messageId: I64, msgIdLen: I64, req: SearchRequest, maxDepth: I64) -> List[U8] ! LdapError {
+	let filterLen = try FilterBerSize(req.filter, 0, maxDepth)
+	let reqAttrs = req.attributes.AsSlice()
+	var attrsBodyLen: I64 = 0
+	var i: I64 = 0
+	for i < reqAttrs.Len() {
+		attrsBodyLen += BerTlvSize(reqAttrs[i].Len())
+		i += 1
+	}
+	let opBodyLen = BerTlvSize(req.baseObject.Len()) + BerIntTlvSize(req.scope.ToCode()) +
+		BerIntTlvSize(req.derefAliases.ToCode()) + BerIntTlvSize(req.sizeLimit) +
+		BerIntTlvSize(req.timeLimit) + 3 + filterLen + BerTlvSize(attrsBodyLen)
+	let out = BeginEnvelope(messageId, msgIdLen, TAG_SEARCH_REQUEST, opBodyLen)
+	AppendBerOctetSlice(out, req.baseObject.Bytes())
+	AppendBerIntWithTag(out, TAG_ENUMERATED, req.scope.ToCode())
+	AppendBerIntWithTag(out, TAG_ENUMERATED, req.derefAliases.ToCode())
+	AppendBerIntWithTag(out, 0x02u8, req.sizeLimit)
+	AppendBerIntWithTag(out, 0x02u8, req.timeLimit)
+	AppendBerBool(out, req.typesOnly)
+	try AppendFilterBer(out, req.filter, 0, maxDepth)
+	AppendBerHeader(out, 0x30u8, attrsBodyLen)
+	i = 0
+	for i < reqAttrs.Len() {
+		AppendBerOctetSlice(out, reqAttrs[i].Bytes())
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun EncodeBindRequest(messageId: I64, msgIdLen: I64, req: BindRequest) -> List[U8] {
+	match req.auth {
+		.Simple(pw) => {
+			let pwBuf = bytes.CloneBytes(pw)
+			defer ZeroizeBytes(pwBuf)
+			let opBodyLen = BerIntTlvSize(req.version) + BerTlvSize(req.name.Len()) + BerTlvSize(pwBuf.Len())
+			let out = BeginEnvelope(messageId, msgIdLen, TAG_BIND_REQUEST, opBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, req.version)
+			AppendBerOctetSlice(out, req.name.Bytes())
+			AppendBerTlvSlice(out, 0x80u8, pwBuf.AsSlice())
+			out
+		}
+		.Sasl(mech, creds) => {
+			let credBuf = bytes.CloneBytes(creds)
+			defer ZeroizeBytes(credBuf)
+			let saslBodyLen = BerTlvSize(mech.Len()) + (if credBuf.Len() > 0 {
+				BerTlvSize(credBuf.Len())
+			} else {
+				0
+			})
+			let opBodyLen = BerIntTlvSize(req.version) + BerTlvSize(req.name.Len()) + BerTlvSize(saslBodyLen)
+			let out = BeginEnvelope(messageId, msgIdLen, TAG_BIND_REQUEST, opBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, req.version)
+			AppendBerOctetSlice(out, req.name.Bytes())
+			AppendBerHeader(out, 0xA3u8, saslBodyLen)
+			AppendBerOctetSlice(out, mech.Bytes())
+			if credBuf.Len() > 0 {
+				AppendBerOctetSlice(out, credBuf.AsSlice())
+			}
+			out
+		}
+	}
+}
+
+fun EncodeModifyRequest(messageId: I64, msgIdLen: I64, req: ModifyRequest) -> List[U8] {
+	let chs = req.changes.AsSlice()
+	var changesBodyLen: I64 = 0
+	var i: I64 = 0
+	for i < chs.Len() {
+		let c = chs[i]
+		changesBodyLen += BerTlvSize(BerIntTlvSize(c.op.ToCode()) + AttributeTlvSize(c.attr))
+		i += 1
+	}
+	let opBodyLen = BerTlvSize(req.object.Len()) + BerTlvSize(changesBodyLen)
+	let out = BeginEnvelope(messageId, msgIdLen, TAG_MODIFY_REQUEST, opBodyLen)
+	AppendBerOctetSlice(out, req.object.Bytes())
+	AppendBerHeader(out, 0x30u8, changesBodyLen)
+	i = 0
+	for i < chs.Len() {
+		let c = chs[i]
+		let chBodyLen = BerIntTlvSize(c.op.ToCode()) + AttributeTlvSize(c.attr)
+		AppendBerHeader(out, 0x30u8, chBodyLen)
+		AppendBerIntWithTag(out, TAG_ENUMERATED, c.op.ToCode())
+		AppendAttribute(out, c.attr)
+		i += 1
+	}
+	out
+}
+
+/// Encodes an `LdapMessage` into RFC 4511 BER bytes in a single exact-capacity allocation.
+pub fun EncodeMessage(msg: LdapMessage) -> List[U8] ! LdapError {
+	let maxDepth = LdapLimits.Default().maxFilterDepth
+	let msgIdLen = BerIntTlvSize(msg.messageId)
+	match msg.op {
+		.SearchResultEntry(entry) => .Ok(EncodeEntryOp(msg.messageId, msgIdLen, TAG_SEARCH_RESULT_ENTRY, entry))
+		.SearchRequest(req) => EncodeSearchRequest(msg.messageId, msgIdLen, req, maxDepth)
+		.BindRequest(req) => .Ok(EncodeBindRequest(msg.messageId, msgIdLen, req))
+		.BindResponse(resp) => {
+			let credLen = match resp.serverSaslCreds {
+				.Some(c) => BerTlvSize(c.Len())
+				.None => 0
+			}
+			let out = BeginEnvelope(
+				msg.messageId,
+				msgIdLen,
+				TAG_BIND_RESPONSE,
+				LdapResultBodySize(resp.result) + credLen,
+			)
+			AppendLdapResultBody(out, resp.result)
+			match resp.serverSaslCreds {
+				.Some(c) => AppendBerTlvSlice(out, 0x87u8, c.AsSlice())
+				.None => {}
+			}
+			.Ok(out)
+		}
+		.UnbindRequest => {
+			let envBodyLen = msgIdLen + 2
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			out.Push(TAG_UNBIND_REQUEST)
+			out.Push(0u8)
+			.Ok(out)
+		}
+		.SearchResultDone(res) => .Ok(EncodeLdapResultOp(msg.messageId, msgIdLen, TAG_SEARCH_RESULT_DONE, res))
+		.ModifyRequest(req) => .Ok(EncodeModifyRequest(msg.messageId, msgIdLen, req))
+		.ModifyResponse(res) => .Ok(EncodeLdapResultOp(msg.messageId, msgIdLen, TAG_MODIFY_RESPONSE, res))
+		.AddRequest(entry) => .Ok(EncodeEntryOp(msg.messageId, msgIdLen, TAG_ADD_REQUEST, entry))
+		.AddResponse(res) => .Ok(EncodeLdapResultOp(msg.messageId, msgIdLen, TAG_ADD_RESPONSE, res))
+		.DeleteRequest(dn) => {
+			let envBodyLen = msgIdLen + BerTlvSize(dn.Len())
+			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
+			AppendBerHeader(out, 0x30u8, envBodyLen)
+			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
+			AppendBerTlvSlice(out, TAG_DEL_REQUEST, dn.Bytes())
+			.Ok(out)
+		}
+		.DeleteResponse(res) => .Ok(EncodeLdapResultOp(msg.messageId, msgIdLen, TAG_DEL_RESPONSE, res))
+		.CompareRequest(req) => {
+			let avaBodyLen = BerTlvSize(req.attribute.Len()) + BerTlvSize(req.assertionValue.Len())
+			let opBodyLen = BerTlvSize(req.entry.Len()) + BerTlvSize(avaBodyLen)
+			let out = BeginEnvelope(msg.messageId, msgIdLen, TAG_COMPARE_REQUEST, opBodyLen)
+			AppendBerOctetSlice(out, req.entry.Bytes())
+			AppendBerHeader(out, 0x30u8, avaBodyLen)
+			AppendBerOctetSlice(out, req.attribute.Bytes())
+			AppendBerOctetSlice(out, req.assertionValue.AsSlice())
+			.Ok(out)
+		}
+		.CompareResponse(res) => .Ok(EncodeLdapResultOp(msg.messageId, msgIdLen, TAG_COMPARE_RESPONSE, res))
+		.ExtendedRequest(req) => {
+			let valLen = match req.requestValue {
+				.Some(v) => BerTlvSize(v.Len())
+				.None => 0
+			}
+			let out = BeginEnvelope(
+				msg.messageId,
+				msgIdLen,
+				TAG_EXTENDED_REQUEST,
+				BerTlvSize(req.requestName.Len()) + valLen,
+			)
+			AppendBerTlvSlice(out, 0x80u8, req.requestName.Bytes())
+			match req.requestValue {
+				.Some(v) => AppendBerTlvSlice(out, 0x81u8, v.AsSlice())
+				.None => {}
+			}
+			.Ok(out)
+		}
+		.ExtendedResponse(resp) => {
+			let nameLen = match resp.responseName {
+				.Some(n) => BerTlvSize(n.Len())
+				.None => 0
+			}
+			let valLen = match resp.responseValue {
+				.Some(v) => BerTlvSize(v.Len())
+				.None => 0
+			}
+			let opBodyLen = LdapResultBodySize(resp.result) + nameLen + valLen
+			let out = BeginEnvelope(msg.messageId, msgIdLen, TAG_EXTENDED_RESPONSE, opBodyLen)
+			AppendLdapResultBody(out, resp.result)
+			match resp.responseName {
+				.Some(n) => AppendBerTlvSlice(out, 0x8Au8, n.Bytes())
+				.None => {}
+			}
+			match resp.responseValue {
+				.Some(v) => AppendBerTlvSlice(out, 0x8Bu8, v.AsSlice())
+				.None => {}
+			}
+			.Ok(out)
+		}
+	}
+}

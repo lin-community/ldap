@@ -106,6 +106,14 @@ fun AppendEscapedBytes(sb: StringBuilder, data: List[U8]) {
 	}
 }
 
+fun AppendAvaFilter(sb: StringBuilder, attr: String, op: String, val: List[U8]) {
+	sb.Append("(")
+	sb.Append(attr)
+	sb.Append(op)
+	AppendEscapedBytes(sb, val)
+	sb.Append(")")
+}
+
 fun FormatFilterInto(sb: StringBuilder, f: LdapFilter, depth: I64, maxDepth: I64) -> Unit ! LdapError {
 	if depth > maxDepth {
 		return .Err(LdapError.New(.LimitExceeded, "filter nesting exceeds maxFilterDepth"))
@@ -137,34 +145,10 @@ fun FormatFilterInto(sb: StringBuilder, f: LdapFilter, depth: I64, maxDepth: I64
 			try FormatFilterInto(sb, items[0], depth + 1, maxDepth)
 			sb.Append(")")
 		}
-		.Equality(attr, val) => {
-			sb.Append("(")
-			sb.Append(attr)
-			sb.Append("=")
-			AppendEscapedBytes(sb, val)
-			sb.Append(")")
-		}
-		.ApproxMatch(attr, val) => {
-			sb.Append("(")
-			sb.Append(attr)
-			sb.Append("~=")
-			AppendEscapedBytes(sb, val)
-			sb.Append(")")
-		}
-		.GreaterOrEqual(attr, val) => {
-			sb.Append("(")
-			sb.Append(attr)
-			sb.Append(">=")
-			AppendEscapedBytes(sb, val)
-			sb.Append(")")
-		}
-		.LessOrEqual(attr, val) => {
-			sb.Append("(")
-			sb.Append(attr)
-			sb.Append("<=")
-			AppendEscapedBytes(sb, val)
-			sb.Append(")")
-		}
+		.Equality(attr, val) => AppendAvaFilter(sb, attr, "=", val)
+		.ApproxMatch(attr, val) => AppendAvaFilter(sb, attr, "~=", val)
+		.GreaterOrEqual(attr, val) => AppendAvaFilter(sb, attr, ">=", val)
+		.LessOrEqual(attr, val) => AppendAvaFilter(sb, attr, "<=", val)
 		.Present(attr) => {
 			sb.Append("(")
 			sb.Append(attr)
@@ -259,11 +243,12 @@ def FilterParser {
 	}
 
 	fun ParseItem(var self) -> LdapFilter ! LdapError {
+		let raw = self.srcBytes
 		let attrStart = self.pos
 		let n = self.len
-		var p = self.pos
+		var p = attrStart
 		for p < n {
-			let b = self.srcBytes[p]
+			let b = raw[p]
 			if b == b'=' || b == b'~' || b == b'>' || b == b'<' {
 				break
 			}
@@ -280,12 +265,12 @@ def FilterParser {
 		if p >= n {
 			return .Err(LdapError.New(.InvalidFilter, "missing comparison operator"))
 		}
-		let op = self.srcBytes[p]
+		let op = raw[p]
 		if op == b'=' {
 			self.pos = p + 1
 			return self.ParseEqualOrSubstring(attr)
 		} else if op == b'~' || op == b'>' || op == b'<' {
-			if p + 1 >= n || self.srcBytes[p + 1] != b'=' {
+			if p + 1 >= n || raw[p + 1] != b'=' {
 				return .Err(LdapError.New(.InvalidFilter, "expected '=' after operator"))
 			}
 			self.pos = p + 2
@@ -302,15 +287,17 @@ def FilterParser {
 		}
 	}
 
+	@Inline
 	fun ParseEqualOrSubstring(var self, attr: String) -> LdapFilter ! LdapError {
+		let raw = self.srcBytes
 		let first = try self.ParseAssertionValue(true)
-		if self.pos >= self.len || self.srcBytes[self.pos] != b'*' {
+		if self.pos >= self.len || raw[self.pos] != b'*' {
 			return .Ok(.Equality(attr, first))
 		}
 		// Consume first '*'
 		self.pos += 1
 		let second = try self.ParseAssertionValue(true)
-		if self.pos >= self.len || self.srcBytes[self.pos] != b'*' {
+		if self.pos >= self.len || raw[self.pos] != b'*' {
 			if first.Len() == 0 && second.Len() == 0 {
 				return .Ok(.Present(attr))
 			}
@@ -331,7 +318,7 @@ def FilterParser {
 		let initial: ?List[U8] = if first.Len() > 0 { .Some(first) } else { .None }
 		let any: List[List[U8]] = []
 		var prev = second
-		for self.pos < self.len && self.srcBytes[self.pos] == b'*' {
+		for self.pos < self.len && raw[self.pos] == b'*' {
 			self.pos += 1
 			if prev.Len() > 0 {
 				any.Push(prev)
@@ -348,12 +335,13 @@ def FilterParser {
 	}
 
 	fun ParseAssertionValue(var self, stopAtStar: Bool) -> List[U8] ! LdapError {
+		let raw = self.srcBytes
 		let start = self.pos
 		let n = self.len
 		var p = start
 		var hasEscape = false
 		for p < n {
-			let b = self.srcBytes[p]
+			let b = raw[p]
 			if b == b')' {
 				break
 			}
@@ -377,15 +365,15 @@ def FilterParser {
 				return .Ok([])
 			}
 			let out = List[U8].WithCapacity(segLen)
-			out.AppendSlice(self.srcBytes[start..p])
+			out.AppendSlice(raw[start..p])
 			return .Ok(out)
 		}
 		let out = List[U8].WithCapacity(p - start + 8)
 		if p > start {
-			out.AppendSlice(self.srcBytes[start..p])
+			out.AppendSlice(raw[start..p])
 		}
 		for p < n {
-			let b = self.srcBytes[p]
+			let b = raw[p]
 			if b == b')' {
 				break
 			}
@@ -401,14 +389,14 @@ def FilterParser {
 					self.pos = p
 					return .Err(LdapError.New(.InvalidFilter, "truncated hex escape in filter"))
 				}
-				let hi = match bytes.HexNibble(self.srcBytes[p + 1]) {
+				let hi = match bytes.HexNibble(raw[p + 1]) {
 					.Some(v) => v
 					.None => {
 						self.pos = p
 						return .Err(LdapError.New(.InvalidFilter, "invalid hex escape digit"))
 					}
 				}
-				let lo = match bytes.HexNibble(self.srcBytes[p + 2]) {
+				let lo = match bytes.HexNibble(raw[p + 2]) {
 					.Some(v) => v
 					.None => {
 						self.pos = p

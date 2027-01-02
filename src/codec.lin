@@ -1,4 +1,4 @@
-//! Sans-IO RFC 4511 LDAPv3 BER message encoder and decoder reusing `asn1` and `bytes`.
+//! Low-level BER encoding/decoding primitives, shared LDAPResult/Attribute codecs, and SASL PLAIN framing.
 
 import asn1
 import bytes
@@ -137,15 +137,26 @@ fun AppendBerBool(out: List[U8], v: Bool) {
 	out.Push(if v { 0xFFu8 } else { 0x00u8 })
 }
 
-fun DecodeEnum(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> I64 ! LdapError {
-	let node = match doc.Node(nodeId) {
-		.Some(n) => n
-		.None => return .Err(LdapError.New(.InvalidMessage, "missing ENUMERATED node"))
+@Inline
+fun CopyOwnedSlice(content: Slice[U8]) -> List[U8] {
+	if content.Len() == 0 {
+		return []
 	}
+	let out = List[U8].WithCapacity(content.Len())
+	out.AppendSlice(content)
+	out
+}
+
+fun DecodeEnum(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> I64 ! LdapError {
+	let idx = nodeId as I64
+	if nodeId < 0i32 || idx >= doc.nodes.Len() {
+		return .Err(LdapError.New(.InvalidMessage, "missing ENUMERATED node"))
+	}
+	let node = doc.nodes[idx]
 	if node.rawTag != TAG_ENUMERATED {
 		return .Err(LdapError.New(.InvalidTag, "expected ENUMERATED (0x0A)"))
 	}
-	let raw = doc.Content(nodeId)
+	let raw = doc.bytes.AsSlice()[node.contentStart..node.contentEnd]
 	if raw.Len() == 0 || raw.Len() > 8 {
 		return .Err(LdapError.New(.InvalidMessage, "invalid ENUMERATED byte length"))
 	}
@@ -160,34 +171,31 @@ fun DecodeEnum(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> I64 ! LdapError {
 
 @Inline
 fun DecodeUtf8Octet(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> String ! LdapError {
-	let node = match doc.Node(nodeId) {
-		.Some(n) => n
-		.None => return .Err(LdapError.New(.InvalidTag, "missing OCTET STRING node"))
+	let idx = nodeId as I64
+	if nodeId < 0i32 || idx >= doc.nodes.Len() {
+		return .Err(LdapError.New(.InvalidTag, "missing OCTET STRING node"))
 	}
+	let node = doc.nodes[idx]
 	if node.rawTag != 0x04u8 {
 		return .Err(LdapError.New(.InvalidTag, "expected OCTET STRING (0x04)"))
 	}
-	.Ok(String.FromBytes(doc.Content(nodeId)))
+	.Ok(String.FromBytes(doc.bytes.AsSlice()[node.contentStart..node.contentEnd]))
 }
 
 @Inline
 fun DecodeRawOctet(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> List[U8] ! LdapError {
-	let node = match doc.Node(nodeId) {
-		.Some(n) => n
-		.None => return .Err(LdapError.New(.InvalidTag, "missing OCTET STRING node"))
+	let idx = nodeId as I64
+	if nodeId < 0i32 || idx >= doc.nodes.Len() {
+		return .Err(LdapError.New(.InvalidTag, "missing OCTET STRING node"))
 	}
+	let node = doc.nodes[idx]
 	if node.rawTag != 0x04u8 {
 		return .Err(LdapError.New(.InvalidTag, "expected OCTET STRING (0x04)"))
 	}
-	let content = doc.Content(nodeId)
-	if content.Len() == 0 {
-		return .Ok([])
-	}
-	let out = List[U8].WithCapacity(content.Len())
-	out.AppendSlice(content)
-	.Ok(out)
+	.Ok(CopyOwnedSlice(doc.bytes.AsSlice()[node.contentStart..node.contentEnd]))
 }
 
+@Inline
 fun DecodeInt(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> I64 ! LdapError {
 	match doc.DecodeI64(nodeId) {
 		.Ok(v) => .Ok(v)
@@ -195,6 +203,7 @@ fun DecodeInt(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> I64 ! LdapError {
 	}
 }
 
+@Inline
 fun DecodeBool(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> Bool ! LdapError {
 	match doc.DecodeBool(nodeId) {
 		.Ok(v) => .Ok(v)
@@ -225,15 +234,15 @@ fun AttributeValsSize(attr: LdapAttribute) -> I64 {
 	total
 }
 
+@Inline
 fun AttributeTlvSize(attr: LdapAttribute) -> I64 {
 	let valsLen = AttributeValsSize(attr)
-	let bodyLen = BerTlvSize(attr.name.Len()) + BerTlvSize(valsLen)
-	BerTlvSize(bodyLen)
+	BerTlvSize(BerTlvSize(attr.name.Len()) + BerTlvSize(valsLen))
 }
 
-fun AppendAttribute(out: List[U8], attr: LdapAttribute) {
+@Inline
+fun AppendAttributeWithValsLen(out: List[U8], attr: LdapAttribute, valsLen: I64) {
 	let vals = attr.values.AsSlice()
-	let valsLen = AttributeValsSize(attr)
 	let bodyLen = BerTlvSize(attr.name.Len()) + BerTlvSize(valsLen)
 	AppendBerHeader(out, 0x30u8, bodyLen)
 	AppendBerOctetSlice(out, attr.name.Bytes())
@@ -245,184 +254,64 @@ fun AppendAttribute(out: List[U8], attr: LdapAttribute) {
 	}
 }
 
-fun FilterBerSize(f: LdapFilter, depth: I64, maxDepth: I64) -> I64 ! LdapError {
-	if depth > maxDepth {
-		return .Err(LdapError.New(.LimitExceeded, "filter nesting exceeds maxFilterDepth"))
-	}
-	match f {
-		.And(items) => {
-			let s = items.AsSlice()
-			var bodyLen: I64 = 0
-			var i: I64 = 0
-			for i < s.Len() {
-				bodyLen += try FilterBerSize(s[i], depth + 1, maxDepth)
-				i += 1
-			}
-			.Ok(BerTlvSize(bodyLen))
-		}
-		.Or(items) => {
-			let s = items.AsSlice()
-			var bodyLen: I64 = 0
-			var i: I64 = 0
-			for i < s.Len() {
-				bodyLen += try FilterBerSize(s[i], depth + 1, maxDepth)
-				i += 1
-			}
-			.Ok(BerTlvSize(bodyLen))
-		}
-		.Not(items) => {
-			if items.Len() != 1 {
-				return .Err(LdapError.New(.InvalidFilter, "NOT filter must wrap one child"))
-			}
-			let innerLen = try FilterBerSize(items[0], depth + 1, maxDepth)
-			.Ok(BerTlvSize(innerLen))
-		}
-		.Equality(attr, val) => .Ok(BerTlvSize(BerTlvSize(attr.Len()) + BerTlvSize(val.Len())))
-		.Substrings(sub) => {
-			var partsLen: I64 = 0
-			match sub.initial {
-				.Some(v) => {
-					partsLen += BerTlvSize(v.Len())
-				}
-				.None => {}
-			}
-			let any = sub.any.AsSlice()
-			var i: I64 = 0
-			for i < any.Len() {
-				partsLen += BerTlvSize(any[i].Len())
-				i += 1
-			}
-			match sub.finalVal {
-				.Some(v) => {
-					partsLen += BerTlvSize(v.Len())
-				}
-				.None => {}
-			}
-			.Ok(BerTlvSize(BerTlvSize(sub.attribute.Len()) + BerTlvSize(partsLen)))
-		}
-		.GreaterOrEqual(attr, val) => .Ok(BerTlvSize(BerTlvSize(attr.Len()) + BerTlvSize(val.Len())))
-		.LessOrEqual(attr, val) => .Ok(BerTlvSize(BerTlvSize(attr.Len()) + BerTlvSize(val.Len())))
-		.Present(attr) => .Ok(BerTlvSize(attr.Len()))
-		.ApproxMatch(attr, val) => .Ok(BerTlvSize(BerTlvSize(attr.Len()) + BerTlvSize(val.Len())))
-	}
+fun AppendAttribute(out: List[U8], attr: LdapAttribute) {
+	AppendAttributeWithValsLen(out, attr, AttributeValsSize(attr))
 }
 
-fun AppendFilterBer(out: List[U8], f: LdapFilter, depth: I64, maxDepth: I64) -> Unit ! LdapError {
-	if depth > maxDepth {
-		return .Err(LdapError.New(.LimitExceeded, "filter nesting exceeds maxFilterDepth"))
+fun DecodeLdapResult(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> LdapResult ! LdapError {
+	let c0 = doc.FirstChild(nodeId)
+	if c0 == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "LDAPResult requires at least 3 fields"))
 	}
-	match f {
-		.And(items) => {
-			let s = items.AsSlice()
-			var bodyLen: I64 = 0
-			var i: I64 = 0
-			for i < s.Len() {
-				bodyLen += try FilterBerSize(s[i], depth + 1, maxDepth)
-				i += 1
-			}
-			AppendBerHeader(out, 0xA0u8, bodyLen)
-			i = 0
-			for i < s.Len() {
-				try AppendFilterBer(out, s[i], depth + 1, maxDepth)
-				i += 1
-			}
-		}
-		.Or(items) => {
-			let s = items.AsSlice()
-			var bodyLen: I64 = 0
-			var i: I64 = 0
-			for i < s.Len() {
-				bodyLen += try FilterBerSize(s[i], depth + 1, maxDepth)
-				i += 1
-			}
-			AppendBerHeader(out, 0xA1u8, bodyLen)
-			i = 0
-			for i < s.Len() {
-				try AppendFilterBer(out, s[i], depth + 1, maxDepth)
-				i += 1
-			}
-		}
-		.Not(items) => {
-			if items.Len() != 1 {
-				return .Err(LdapError.New(.InvalidFilter, "NOT filter must wrap one child"))
-			}
-			let innerLen = try FilterBerSize(items[0], depth + 1, maxDepth)
-			AppendBerHeader(out, 0xA2u8, innerLen)
-			try AppendFilterBer(out, items[0], depth + 1, maxDepth)
-		}
-		.Equality(attr, val) => {
-			let bodyLen = BerTlvSize(attr.Len()) + BerTlvSize(val.Len())
-			AppendBerHeader(out, 0xA3u8, bodyLen)
-			AppendBerOctetSlice(out, attr.Bytes())
-			AppendBerOctetSlice(out, val.AsSlice())
-		}
-		.Substrings(sub) => {
-			var partsLen: I64 = 0
-			match sub.initial {
-				.Some(v) => {
-					partsLen += BerTlvSize(v.Len())
-				}
-				.None => {}
-			}
-			let any = sub.any.AsSlice()
-			var i: I64 = 0
-			for i < any.Len() {
-				partsLen += BerTlvSize(any[i].Len())
-				i += 1
-			}
-			match sub.finalVal {
-				.Some(v) => {
-					partsLen += BerTlvSize(v.Len())
-				}
-				.None => {}
-			}
-			let bodyLen = BerTlvSize(sub.attribute.Len()) + BerTlvSize(partsLen)
-			AppendBerHeader(out, 0xA4u8, bodyLen)
-			AppendBerOctetSlice(out, sub.attribute.Bytes())
-			AppendBerHeader(out, 0x30u8, partsLen)
-			match sub.initial {
-				.Some(v) => AppendBerTlvSlice(out, 0x80u8, v.AsSlice())
-				.None => {}
-			}
-			i = 0
-			for i < any.Len() {
-				AppendBerTlvSlice(out, 0x81u8, any[i].AsSlice())
-				i += 1
-			}
-			match sub.finalVal {
-				.Some(v) => AppendBerTlvSlice(out, 0x82u8, v.AsSlice())
-				.None => {}
-			}
-		}
-		.GreaterOrEqual(attr, val) => {
-			let bodyLen = BerTlvSize(attr.Len()) + BerTlvSize(val.Len())
-			AppendBerHeader(out, 0xA5u8, bodyLen)
-			AppendBerOctetSlice(out, attr.Bytes())
-			AppendBerOctetSlice(out, val.AsSlice())
-		}
-		.LessOrEqual(attr, val) => {
-			let bodyLen = BerTlvSize(attr.Len()) + BerTlvSize(val.Len())
-			AppendBerHeader(out, 0xA6u8, bodyLen)
-			AppendBerOctetSlice(out, attr.Bytes())
-			AppendBerOctetSlice(out, val.AsSlice())
-		}
-		.Present(attr) => AppendBerTlvSlice(out, 0x87u8, attr.Bytes())
-		.ApproxMatch(attr, val) => {
-			let bodyLen = BerTlvSize(attr.Len()) + BerTlvSize(val.Len())
-			AppendBerHeader(out, 0xA8u8, bodyLen)
-			AppendBerOctetSlice(out, attr.Bytes())
-			AppendBerOctetSlice(out, val.AsSlice())
-		}
+	let c1 = doc.NextSibling(c0)
+	if c1 == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "LDAPResult requires at least 3 fields"))
 	}
-	.Ok(.())
+	let c2 = doc.NextSibling(c1)
+	if c2 == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "LDAPResult requires at least 3 fields"))
+	}
+	let code = try DecodeEnum(doc, c0)
+	let matched = try DecodeUtf8Octet(doc, c1)
+	let diag = try DecodeUtf8Octet(doc, c2)
+	.Ok(LdapResult{ resultCode: code; matchedDn: matched; diagnosticMessage: diag })
 }
 
-/// Encodes an RFC 4511 `Filter` TLV directly into a single exact-sized BER buffer.
-pub fun EncodeFilterBer(f: LdapFilter, depth: I64, maxDepth: I64) -> List[U8] ! LdapError {
-	let totalLen = try FilterBerSize(f, depth, maxDepth)
-	let out = List[U8].WithCapacity(totalLen)
-	try AppendFilterBer(out, f, depth, maxDepth)
-	.Ok(out)
+fun DecodePartialAttribute(doc: asn1.DerDoc, attrNodeId: asn1.NodeId, limits: LdapLimits) -> LdapAttribute ! LdapError {
+	let nameId = doc.FirstChild(attrNodeId)
+	if nameId == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "PartialAttribute requires name and values"))
+	}
+	let valSetId = doc.NextSibling(nameId)
+	if valSetId == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "PartialAttribute requires name and values"))
+	}
+	let name = try DecodeUtf8Octet(doc, nameId)
+	let valCount = doc.ChildCount(valSetId)
+	if valCount > limits.maxValuesPerAttr {
+		return .Err(LdapError.New(.LimitExceeded, "attribute '${name}' exceeds maxValuesPerAttr"))
+	}
+	let vals = List[List[U8]].WithCapacity(valCount)
+	var valId = doc.FirstChild(valSetId)
+	for valId != asn1.INVALID_NODE {
+		vals.Push(try DecodeRawOctet(doc, valId))
+		valId = doc.NextSibling(valId)
+	}
+	.Ok(LdapAttribute{ name: name; values: vals })
+}
+
+fun DecodeAttributes(doc: asn1.DerDoc, seqNodeId: asn1.NodeId, limits: LdapLimits) -> List[LdapAttribute] ! LdapError {
+	let attrCount = doc.ChildCount(seqNodeId)
+	if attrCount > limits.maxAttributes {
+		return .Err(LdapError.New(.LimitExceeded, "entry exceeds maxAttributes"))
+	}
+	let attrs = List[LdapAttribute].WithCapacity(attrCount)
+	var attrId = doc.FirstChild(seqNodeId)
+	for attrId != asn1.INVALID_NODE {
+		attrs.Push(try DecodePartialAttribute(doc, attrId, limits))
+		attrId = doc.NextSibling(attrId)
+	}
+	.Ok(attrs)
 }
 
 /// Builds a SASL PLAIN payload (`authzid\0authcid\0password`). Zeroizes password copy on return.
@@ -442,668 +331,4 @@ pub fun BuildSaslPlainCreds(authzid: String, authcid: String, password: List[U8]
 		out.AppendSlice(pwCopy.AsSlice())
 	}
 	out
-}
-
-/// Encodes an `LdapMessage` into RFC 4511 BER bytes in a single exact-capacity allocation.
-pub fun EncodeMessage(msg: LdapMessage) -> List[U8] ! LdapError {
-	let maxDepth = LdapLimits.Default().maxFilterDepth
-	let msgIdLen = BerIntTlvSize(msg.messageId)
-	match msg.op {
-		.SearchResultEntry(entry) => {
-			let attrs = entry.attributes.AsSlice()
-			var attrsBodyLen: I64 = 0
-			var i: I64 = 0
-			for i < attrs.Len() {
-				attrsBodyLen += AttributeTlvSize(attrs[i])
-				i += 1
-			}
-			let opBodyLen = BerTlvSize(entry.dn.Len()) + BerTlvSize(attrsBodyLen)
-			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
-			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-			AppendBerHeader(out, 0x30u8, envBodyLen)
-			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-			AppendBerHeader(out, TAG_SEARCH_RESULT_ENTRY, opBodyLen)
-			AppendBerOctetSlice(out, entry.dn.Bytes())
-			AppendBerHeader(out, 0x30u8, attrsBodyLen)
-			i = 0
-			for i < attrs.Len() {
-				AppendAttribute(out, attrs[i])
-				i += 1
-			}
-			.Ok(out)
-		}
-		.SearchRequest(req) => {
-			let filterLen = try FilterBerSize(req.filter, 0, maxDepth)
-			let reqAttrs = req.attributes.AsSlice()
-			var attrsBodyLen: I64 = 0
-			var i: I64 = 0
-			for i < reqAttrs.Len() {
-				attrsBodyLen += BerTlvSize(reqAttrs[i].Len())
-				i += 1
-			}
-			let opBodyLen = BerTlvSize(req.baseObject.Len()) + BerIntTlvSize(req.scope.ToCode()) +
-				BerIntTlvSize(req.derefAliases.ToCode()) + BerIntTlvSize(req.sizeLimit) +
-				BerIntTlvSize(req.timeLimit) + 3 + filterLen + BerTlvSize(attrsBodyLen)
-			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
-			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-			AppendBerHeader(out, 0x30u8, envBodyLen)
-			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-			AppendBerHeader(out, TAG_SEARCH_REQUEST, opBodyLen)
-			AppendBerOctetSlice(out, req.baseObject.Bytes())
-			AppendBerIntWithTag(out, TAG_ENUMERATED, req.scope.ToCode())
-			AppendBerIntWithTag(out, TAG_ENUMERATED, req.derefAliases.ToCode())
-			AppendBerIntWithTag(out, 0x02u8, req.sizeLimit)
-			AppendBerIntWithTag(out, 0x02u8, req.timeLimit)
-			AppendBerBool(out, req.typesOnly)
-			try AppendFilterBer(out, req.filter, 0, maxDepth)
-			AppendBerHeader(out, 0x30u8, attrsBodyLen)
-			i = 0
-			for i < reqAttrs.Len() {
-				AppendBerOctetSlice(out, reqAttrs[i].Bytes())
-				i += 1
-			}
-			.Ok(out)
-		}
-		.BindRequest(req) => {
-			match req.auth {
-				.Simple(pw) => {
-					let pwBuf = bytes.CloneBytes(pw)
-					defer ZeroizeBytes(pwBuf)
-					let opBodyLen = BerIntTlvSize(req.version) + BerTlvSize(req.name.Len()) + BerTlvSize(pwBuf.Len())
-					let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
-					let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-					AppendBerHeader(out, 0x30u8, envBodyLen)
-					AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-					AppendBerHeader(out, TAG_BIND_REQUEST, opBodyLen)
-					AppendBerIntWithTag(out, 0x02u8, req.version)
-					AppendBerOctetSlice(out, req.name.Bytes())
-					AppendBerTlvSlice(out, 0x80u8, pwBuf.AsSlice())
-					.Ok(out)
-				}
-				.Sasl(mech, creds) => {
-					let credBuf = bytes.CloneBytes(creds)
-					defer ZeroizeBytes(credBuf)
-					let saslBodyLen = BerTlvSize(mech.Len()) + (if credBuf.Len() > 0 {
-						BerTlvSize(credBuf.Len())
-					} else {
-						0
-					})
-					let opBodyLen = BerIntTlvSize(req.version) + BerTlvSize(req.name.Len()) + BerTlvSize(saslBodyLen)
-					let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
-					let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-					AppendBerHeader(out, 0x30u8, envBodyLen)
-					AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-					AppendBerHeader(out, TAG_BIND_REQUEST, opBodyLen)
-					AppendBerIntWithTag(out, 0x02u8, req.version)
-					AppendBerOctetSlice(out, req.name.Bytes())
-					AppendBerHeader(out, 0xA3u8, saslBodyLen)
-					AppendBerOctetSlice(out, mech.Bytes())
-					if credBuf.Len() > 0 {
-						AppendBerOctetSlice(out, credBuf.AsSlice())
-					}
-					.Ok(out)
-				}
-			}
-		}
-		.BindResponse(resp) => {
-			let credLen = match resp.serverSaslCreds {
-				.Some(c) => BerTlvSize(c.Len())
-				.None => 0
-			}
-			let opBodyLen = LdapResultBodySize(resp.result) + credLen
-			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
-			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-			AppendBerHeader(out, 0x30u8, envBodyLen)
-			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-			AppendBerHeader(out, TAG_BIND_RESPONSE, opBodyLen)
-			AppendLdapResultBody(out, resp.result)
-			match resp.serverSaslCreds {
-				.Some(c) => AppendBerTlvSlice(out, 0x87u8, c.AsSlice())
-				.None => {}
-			}
-			.Ok(out)
-		}
-		.UnbindRequest => {
-			let envBodyLen = msgIdLen + 2
-			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-			AppendBerHeader(out, 0x30u8, envBodyLen)
-			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-			out.Push(TAG_UNBIND_REQUEST)
-			out.Push(0u8)
-			.Ok(out)
-		}
-		.SearchResultDone(res) => {
-			let opBodyLen = LdapResultBodySize(res)
-			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
-			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-			AppendBerHeader(out, 0x30u8, envBodyLen)
-			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-			AppendBerHeader(out, TAG_SEARCH_RESULT_DONE, opBodyLen)
-			AppendLdapResultBody(out, res)
-			.Ok(out)
-		}
-		.ModifyRequest(req) => {
-			let chs = req.changes.AsSlice()
-			var changesBodyLen: I64 = 0
-			var i: I64 = 0
-			for i < chs.Len() {
-				let c = chs[i]
-				changesBodyLen += BerTlvSize(BerIntTlvSize(c.op.ToCode()) + AttributeTlvSize(c.attr))
-				i += 1
-			}
-			let opBodyLen = BerTlvSize(req.object.Len()) + BerTlvSize(changesBodyLen)
-			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
-			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-			AppendBerHeader(out, 0x30u8, envBodyLen)
-			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-			AppendBerHeader(out, TAG_MODIFY_REQUEST, opBodyLen)
-			AppendBerOctetSlice(out, req.object.Bytes())
-			AppendBerHeader(out, 0x30u8, changesBodyLen)
-			i = 0
-			for i < chs.Len() {
-				let c = chs[i]
-				let chBodyLen = BerIntTlvSize(c.op.ToCode()) + AttributeTlvSize(c.attr)
-				AppendBerHeader(out, 0x30u8, chBodyLen)
-				AppendBerIntWithTag(out, TAG_ENUMERATED, c.op.ToCode())
-				AppendAttribute(out, c.attr)
-				i += 1
-			}
-			.Ok(out)
-		}
-		.ModifyResponse(res) => {
-			let opBodyLen = LdapResultBodySize(res)
-			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
-			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-			AppendBerHeader(out, 0x30u8, envBodyLen)
-			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-			AppendBerHeader(out, TAG_MODIFY_RESPONSE, opBodyLen)
-			AppendLdapResultBody(out, res)
-			.Ok(out)
-		}
-		.AddRequest(entry) => {
-			let attrs = entry.attributes.AsSlice()
-			var attrsBodyLen: I64 = 0
-			var i: I64 = 0
-			for i < attrs.Len() {
-				attrsBodyLen += AttributeTlvSize(attrs[i])
-				i += 1
-			}
-			let opBodyLen = BerTlvSize(entry.dn.Len()) + BerTlvSize(attrsBodyLen)
-			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
-			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-			AppendBerHeader(out, 0x30u8, envBodyLen)
-			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-			AppendBerHeader(out, TAG_ADD_REQUEST, opBodyLen)
-			AppendBerOctetSlice(out, entry.dn.Bytes())
-			AppendBerHeader(out, 0x30u8, attrsBodyLen)
-			i = 0
-			for i < attrs.Len() {
-				AppendAttribute(out, attrs[i])
-				i += 1
-			}
-			.Ok(out)
-		}
-		.AddResponse(res) => {
-			let opBodyLen = LdapResultBodySize(res)
-			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
-			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-			AppendBerHeader(out, 0x30u8, envBodyLen)
-			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-			AppendBerHeader(out, TAG_ADD_RESPONSE, opBodyLen)
-			AppendLdapResultBody(out, res)
-			.Ok(out)
-		}
-		.DeleteRequest(dn) => {
-			let envBodyLen = msgIdLen + BerTlvSize(dn.Len())
-			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-			AppendBerHeader(out, 0x30u8, envBodyLen)
-			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-			AppendBerTlvSlice(out, TAG_DEL_REQUEST, dn.Bytes())
-			.Ok(out)
-		}
-		.DeleteResponse(res) => {
-			let opBodyLen = LdapResultBodySize(res)
-			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
-			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-			AppendBerHeader(out, 0x30u8, envBodyLen)
-			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-			AppendBerHeader(out, TAG_DEL_RESPONSE, opBodyLen)
-			AppendLdapResultBody(out, res)
-			.Ok(out)
-		}
-		.CompareRequest(req) => {
-			let avaBodyLen = BerTlvSize(req.attribute.Len()) + BerTlvSize(req.assertionValue.Len())
-			let opBodyLen = BerTlvSize(req.entry.Len()) + BerTlvSize(avaBodyLen)
-			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
-			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-			AppendBerHeader(out, 0x30u8, envBodyLen)
-			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-			AppendBerHeader(out, TAG_COMPARE_REQUEST, opBodyLen)
-			AppendBerOctetSlice(out, req.entry.Bytes())
-			AppendBerHeader(out, 0x30u8, avaBodyLen)
-			AppendBerOctetSlice(out, req.attribute.Bytes())
-			AppendBerOctetSlice(out, req.assertionValue.AsSlice())
-			.Ok(out)
-		}
-		.CompareResponse(res) => {
-			let opBodyLen = LdapResultBodySize(res)
-			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
-			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-			AppendBerHeader(out, 0x30u8, envBodyLen)
-			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-			AppendBerHeader(out, TAG_COMPARE_RESPONSE, opBodyLen)
-			AppendLdapResultBody(out, res)
-			.Ok(out)
-		}
-		.ExtendedRequest(req) => {
-			let valLen = match req.requestValue {
-				.Some(v) => BerTlvSize(v.Len())
-				.None => 0
-			}
-			let opBodyLen = BerTlvSize(req.requestName.Len()) + valLen
-			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
-			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-			AppendBerHeader(out, 0x30u8, envBodyLen)
-			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-			AppendBerHeader(out, TAG_EXTENDED_REQUEST, opBodyLen)
-			AppendBerTlvSlice(out, 0x80u8, req.requestName.Bytes())
-			match req.requestValue {
-				.Some(v) => AppendBerTlvSlice(out, 0x81u8, v.AsSlice())
-				.None => {}
-			}
-			.Ok(out)
-		}
-		.ExtendedResponse(resp) => {
-			let nameLen = match resp.responseName {
-				.Some(n) => BerTlvSize(n.Len())
-				.None => 0
-			}
-			let valLen = match resp.responseValue {
-				.Some(v) => BerTlvSize(v.Len())
-				.None => 0
-			}
-			let opBodyLen = LdapResultBodySize(resp.result) + nameLen + valLen
-			let envBodyLen = msgIdLen + BerTlvSize(opBodyLen)
-			let out = List[U8].WithCapacity(BerTlvSize(envBodyLen))
-			AppendBerHeader(out, 0x30u8, envBodyLen)
-			AppendBerIntWithTag(out, 0x02u8, msg.messageId)
-			AppendBerHeader(out, TAG_EXTENDED_RESPONSE, opBodyLen)
-			AppendLdapResultBody(out, resp.result)
-			match resp.responseName {
-				.Some(n) => AppendBerTlvSlice(out, 0x8Au8, n.Bytes())
-				.None => {}
-			}
-			match resp.responseValue {
-				.Some(v) => AppendBerTlvSlice(out, 0x8Bu8, v.AsSlice())
-				.None => {}
-			}
-			.Ok(out)
-		}
-	}
-}
-
-fun DecodeLdapResult(doc: asn1.DerDoc, nodeId: asn1.NodeId) -> LdapResult ! LdapError {
-	let kids = doc.Children(nodeId)
-	if kids.Len() < 3 {
-		return .Err(LdapError.New(.InvalidMessage, "LDAPResult requires at least 3 fields"))
-	}
-	let code = try DecodeEnum(doc, kids[0])
-	let matched = try DecodeUtf8Octet(doc, kids[1])
-	let diag = try DecodeUtf8Octet(doc, kids[2])
-	.Ok(LdapResult{ resultCode: code; matchedDn: matched; diagnosticMessage: diag })
-}
-
-fun DecodeAttributes(doc: asn1.DerDoc, seqNodeId: asn1.NodeId, limits: LdapLimits) -> List[LdapAttribute] ! LdapError {
-	let attrNodes = doc.Children(seqNodeId)
-	if attrNodes.Len() > limits.maxAttributes {
-		return .Err(LdapError.New(.LimitExceeded, "entry exceeds maxAttributes"))
-	}
-	let attrs = List[LdapAttribute].WithCapacity(attrNodes.Len())
-	var i: I64 = 0
-	for i < attrNodes.Len() {
-		let pair = doc.Children(attrNodes[i])
-		if pair.Len() < 2 {
-			return .Err(LdapError.New(.InvalidMessage, "PartialAttribute requires name and values"))
-		}
-		let name = try DecodeUtf8Octet(doc, pair[0])
-		let valNodes = doc.Children(pair[1])
-		if valNodes.Len() > limits.maxValuesPerAttr {
-			return .Err(LdapError.New(.LimitExceeded, "attribute '${name}' exceeds maxValuesPerAttr"))
-		}
-		let vals = List[List[U8]].WithCapacity(valNodes.Len())
-		var j: I64 = 0
-		for j < valNodes.Len() {
-			vals.Push(try DecodeRawOctet(doc, valNodes[j]))
-			j += 1
-		}
-		attrs.Push(LdapAttribute{ name: name; values: vals })
-		i += 1
-	}
-	.Ok(attrs)
-}
-
-fun DecodeFilterNode(doc: asn1.DerDoc, nodeId: asn1.NodeId, depth: I64, limits: LdapLimits) -> LdapFilter ! LdapError {
-	if depth > limits.maxFilterDepth {
-		return .Err(LdapError.New(.LimitExceeded, "BER filter exceeds maxFilterDepth"))
-	}
-	let node = match doc.Node(nodeId) {
-		.Some(n) => n
-		.None => return .Err(LdapError.New(.InvalidMessage, "missing filter node"))
-	}
-	let tag = node.rawTag
-	if tag == 0xA0u8 || tag == 0xA1u8 {
-		let kids = doc.Children(nodeId)
-		let list = List[LdapFilter].WithCapacity(kids.Len())
-		var i: I64 = 0
-		for i < kids.Len() {
-			list.Push(try DecodeFilterNode(doc, kids[i], depth + 1, limits))
-			i += 1
-		}
-		return if tag == 0xA0u8 {
-			.Ok(.And(list))
-		} else {
-			.Ok(.Or(list))
-		}
-	}
-	if tag == 0xA2u8 {
-		let kids = doc.Children(nodeId)
-		if kids.Len() != 1 {
-			return .Err(LdapError.New(.InvalidFilter, "NOT filter must have 1 child"))
-		}
-		let child = try DecodeFilterNode(doc, kids[0], depth + 1, limits)
-		return .Ok(.Not([child]))
-	}
-	if tag == 0xA3u8 || tag == 0xA5u8 || tag == 0xA6u8 || tag == 0xA8u8 {
-		let kids = doc.Children(nodeId)
-		if kids.Len() != 2 {
-			return .Err(LdapError.New(.InvalidFilter, "AVA filter requires 2 children"))
-		}
-		let attr = try DecodeUtf8Octet(doc, kids[0])
-		let val = try DecodeRawOctet(doc, kids[1])
-		if tag == 0xA3u8 {
-			return .Ok(.Equality(attr, val))
-		} else if tag == 0xA5u8 {
-			return .Ok(.GreaterOrEqual(attr, val))
-		} else if tag == 0xA6u8 {
-			return .Ok(.LessOrEqual(attr, val))
-		}
-		return .Ok(.ApproxMatch(attr, val))
-	}
-	if tag == 0xA4u8 {
-		let kids = doc.Children(nodeId)
-		if kids.Len() != 2 {
-			return .Err(LdapError.New(.InvalidFilter, "substring filter requires 2 children"))
-		}
-		let attr = try DecodeUtf8Octet(doc, kids[0])
-		let subNodes = doc.Children(kids[1])
-		var initial: ?List[U8] = .None
-		var finalVal: ?List[U8] = .None
-		let any: List[List[U8]] = []
-		var i: I64 = 0
-		for i < subNodes.Len() {
-			let sn = match doc.Node(subNodes[i]) {
-				.Some(n) => n
-				.None => return .Err(LdapError.New(.InvalidFilter, "missing substring part"))
-			}
-			let content = doc.Content(subNodes[i])
-			let owned = List[U8].WithCapacity(content.Len())
-			bytes.AppendSlice(owned, content)
-			if sn.rawTag == 0x80u8 {
-				initial = .Some(owned)
-			} else if sn.rawTag == 0x81u8 {
-				any.Push(owned)
-			} else if sn.rawTag == 0x82u8 {
-				finalVal = .Some(owned)
-			} else {
-				return .Err(LdapError.New(.InvalidTag, "invalid substring component tag"))
-			}
-			i += 1
-		}
-		return .Ok(.Substrings(SubstringFilter{
-			attribute: attr
-			initial: initial
-			any: any
-			finalVal: finalVal
-		}))
-	}
-	if tag == 0x87u8 {
-		let content = doc.Content(nodeId)
-		return .Ok(.Present(SliceBytesToStr(content)))
-	}
-	.Err(LdapError.New(.InvalidTag, "unsupported filter tag: 0x${bytes.HexEncode([tag])}"))
-}
-
-/// Strictly decodes one RFC 4511 `LDAPMessage` using `asn1.ParseDerWithLimits` and `limits`.
-pub fun DecodeMessageWithLimits(data: Slice[U8], limits: LdapLimits) -> LdapMessage ! LdapError {
-	try limits.Validate()
-	let asnLimits = asn1.Asn1Limits{
-		maxBytes: limits.maxMessageBytes
-		maxDepth: limits.maxDepth
-		maxNodes: limits.maxNodes
-	}
-	let doc = match asn1.ParseDerWithLimits(data, asnLimits) {
-		.Ok(d) => d
-		.Err(e) => {
-			let kind: LdapErrorKind = match e.kind {
-				.LimitExceeded => .LimitExceeded
-				_ => .InvalidMessage
-			}
-			return .Err(LdapError.New(kind, e.ToString()))
-		}
-	}
-	let root = doc.Root()
-	if !doc.IsSequence(root) {
-		return .Err(LdapError.New(.InvalidTag, "LDAPMessage must be SEQUENCE"))
-	}
-	let topKids = doc.Children(root)
-	if topKids.Len() < 2 {
-		return .Err(LdapError.New(.InvalidMessage, "LDAPMessage requires messageID and protocolOp"))
-	}
-	let messageId = try DecodeInt(doc, topKids[0])
-	let opNodeId = topKids[1]
-	let opNode = match doc.Node(opNodeId) {
-		.Some(n) => n
-		.None => return .Err(LdapError.New(.InvalidMessage, "missing protocolOp node"))
-	}
-	let op: LdapOp = if opNode.rawTag == TAG_BIND_REQUEST {
-		let kids = doc.Children(opNodeId)
-		if kids.Len() < 3 {
-			return .Err(LdapError.New(.InvalidMessage, "BindRequest requires 3 fields"))
-		}
-		let version = try DecodeInt(doc, kids[0])
-		let name = try DecodeUtf8Octet(doc, kids[1])
-		let authNode = match doc.Node(kids[2]) {
-			.Some(n) => n
-			.None => return .Err(LdapError.New(.InvalidMessage, "missing auth node"))
-		}
-		let auth: BindAuth = if authNode.rawTag == 0x80u8 {
-			let pw = List[U8].WithCapacity(doc.Content(kids[2]).Len())
-			bytes.AppendSlice(pw, doc.Content(kids[2]))
-			.Simple(pw)
-		} else if authNode.rawTag == 0xA3u8 {
-			let sk = doc.Children(kids[2])
-			if sk.Len() < 1 {
-				return .Err(LdapError.New(.InvalidMessage, "SASL credentials require mechanism"))
-			}
-			let mech = try DecodeUtf8Octet(doc, sk[0])
-			let creds: List[U8] = if sk.Len() >= 2 {
-				try DecodeRawOctet(doc, sk[1])
-			} else {
-				[]
-			}
-			.Sasl(mech, creds)
-		} else {
-			return .Err(LdapError.New(.InvalidTag, "unsupported BindRequest authentication tag"))
-		}
-		.BindRequest(BindRequest{ version: version; name: name; auth: auth })
-	} else if opNode.rawTag == TAG_BIND_RESPONSE {
-		let res = try DecodeLdapResult(doc, opNodeId)
-		let kids = doc.Children(opNodeId)
-		var serverCreds: ?List[U8] = .None
-		var i: I64 = 3
-		for i < kids.Len() {
-			if let .Some(n) = doc.Node(kids[i]) {
-				if n.rawTag == 0x87u8 {
-					let owned = List[U8].WithCapacity(doc.Content(kids[i]).Len())
-					bytes.AppendSlice(owned, doc.Content(kids[i]))
-					serverCreds = .Some(owned)
-				}
-			}
-			i += 1
-		}
-		.BindResponse(BindResponse{ result: res; serverSaslCreds: serverCreds })
-	} else if opNode.rawTag == TAG_UNBIND_REQUEST {
-		.UnbindRequest
-	} else if opNode.rawTag == TAG_SEARCH_REQUEST {
-		let kids = doc.Children(opNodeId)
-		if kids.Len() < 8 {
-			return .Err(LdapError.New(.InvalidMessage, "SearchRequest requires 8 fields"))
-		}
-		let baseObject = try DecodeUtf8Octet(doc, kids[0])
-		let scope = try SearchScope.FromCode(try DecodeEnum(doc, kids[1]))
-		let deref = try DerefAliases.FromCode(try DecodeEnum(doc, kids[2]))
-		let sizeLimit = try DecodeInt(doc, kids[3])
-		let timeLimit = try DecodeInt(doc, kids[4])
-		let typesOnly = try DecodeBool(doc, kids[5])
-		let filter = try DecodeFilterNode(doc, kids[6], 0, limits)
-		let attrKids = doc.Children(kids[7])
-		if attrKids.Len() > limits.maxAttributes {
-			return .Err(LdapError.New(.LimitExceeded, "SearchRequest exceeds maxAttributes"))
-		}
-		let attrs = List[String].WithCapacity(attrKids.Len())
-		var i: I64 = 0
-		for i < attrKids.Len() {
-			attrs.Push(try DecodeUtf8Octet(doc, attrKids[i]))
-			i += 1
-		}
-		.SearchRequest(SearchRequest{
-			baseObject: baseObject
-			scope: scope
-			derefAliases: deref
-			sizeLimit: sizeLimit
-			timeLimit: timeLimit
-			typesOnly: typesOnly
-			filter: filter
-			attributes: attrs
-		})
-	} else if opNode.rawTag == TAG_SEARCH_RESULT_ENTRY {
-		let kids = doc.Children(opNodeId)
-		if kids.Len() < 2 {
-			return .Err(LdapError.New(.InvalidMessage, "SearchResultEntry requires dn and attributes"))
-		}
-		let dn = try DecodeUtf8Octet(doc, kids[0])
-		let attrs = try DecodeAttributes(doc, kids[1], limits)
-		.SearchResultEntry(LdapEntry{ dn: dn; attributes: attrs })
-	} else if opNode.rawTag == TAG_SEARCH_RESULT_DONE {
-		.SearchResultDone(try DecodeLdapResult(doc, opNodeId))
-	} else if opNode.rawTag == TAG_MODIFY_REQUEST {
-		let kids = doc.Children(opNodeId)
-		if kids.Len() < 2 {
-			return .Err(LdapError.New(.InvalidMessage, "ModifyRequest requires object and changes"))
-		}
-		let obj = try DecodeUtf8Octet(doc, kids[0])
-		let chKids = doc.Children(kids[1])
-		if chKids.Len() > limits.maxAttributes {
-			return .Err(LdapError.New(.LimitExceeded, "ModifyRequest exceeds maxAttributes"))
-		}
-		let changes = List[LdapModification].WithCapacity(chKids.Len())
-		var i: I64 = 0
-		for i < chKids.Len() {
-			let cKids = doc.Children(chKids[i])
-			if cKids.Len() < 2 {
-				return .Err(LdapError.New(.InvalidMessage, "modification requires op and attribute"))
-			}
-			let mOp = try ModifyOpKind.FromCode(try DecodeEnum(doc, cKids[0]))
-			let pair = doc.Children(cKids[1])
-			if pair.Len() < 2 {
-				return .Err(LdapError.New(.InvalidMessage, "modification attribute invalid"))
-			}
-			let attrName = try DecodeUtf8Octet(doc, pair[0])
-			let valNodes = doc.Children(pair[1])
-			if valNodes.Len() > limits.maxValuesPerAttr {
-				return .Err(LdapError.New(.LimitExceeded, "attribute exceeds maxValuesPerAttr"))
-			}
-			let vals = List[List[U8]].WithCapacity(valNodes.Len())
-			var j: I64 = 0
-			for j < valNodes.Len() {
-				vals.Push(try DecodeRawOctet(doc, valNodes[j]))
-				j += 1
-			}
-			changes.Push(LdapModification{ op: mOp; attr: LdapAttribute{ name: attrName; values: vals } })
-			i += 1
-		}
-		.ModifyRequest(ModifyRequest{ object: obj; changes: changes })
-	} else if opNode.rawTag == TAG_MODIFY_RESPONSE {
-		.ModifyResponse(try DecodeLdapResult(doc, opNodeId))
-	} else if opNode.rawTag == TAG_ADD_REQUEST {
-		let kids = doc.Children(opNodeId)
-		if kids.Len() < 2 {
-			return .Err(LdapError.New(.InvalidMessage, "AddRequest requires dn and attributes"))
-		}
-		let dn = try DecodeUtf8Octet(doc, kids[0])
-		let attrs = try DecodeAttributes(doc, kids[1], limits)
-		.AddRequest(LdapEntry{ dn: dn; attributes: attrs })
-	} else if opNode.rawTag == TAG_ADD_RESPONSE {
-		.AddResponse(try DecodeLdapResult(doc, opNodeId))
-	} else if opNode.rawTag == TAG_DEL_REQUEST {
-		.DeleteRequest(SliceBytesToStr(doc.Content(opNodeId)))
-	} else if opNode.rawTag == TAG_DEL_RESPONSE {
-		.DeleteResponse(try DecodeLdapResult(doc, opNodeId))
-	} else if opNode.rawTag == TAG_COMPARE_REQUEST {
-		let kids = doc.Children(opNodeId)
-		if kids.Len() < 2 {
-			return .Err(LdapError.New(.InvalidMessage, "CompareRequest requires entry and AVA"))
-		}
-		let entry = try DecodeUtf8Octet(doc, kids[0])
-		let avaKids = doc.Children(kids[1])
-		if avaKids.Len() < 2 {
-			return .Err(LdapError.New(.InvalidMessage, "CompareRequest AVA requires 2 fields"))
-		}
-		let attr = try DecodeUtf8Octet(doc, avaKids[0])
-		let val = try DecodeRawOctet(doc, avaKids[1])
-		.CompareRequest(CompareRequest{ entry: entry; attribute: attr; assertionValue: val })
-	} else if opNode.rawTag == TAG_COMPARE_RESPONSE {
-		.CompareResponse(try DecodeLdapResult(doc, opNodeId))
-	} else if opNode.rawTag == TAG_EXTENDED_REQUEST {
-		let kids = doc.Children(opNodeId)
-		if kids.Len() < 1 {
-			return .Err(LdapError.New(.InvalidMessage, "ExtendedRequest requires requestName"))
-		}
-		let reqName = SliceBytesToStr(doc.Content(kids[0]))
-		let reqVal: ?List[U8] = if kids.Len() >= 2 {
-			let owned = List[U8].WithCapacity(doc.Content(kids[1]).Len())
-			bytes.AppendSlice(owned, doc.Content(kids[1]))
-			.Some(owned)
-		} else {
-			.None
-		}
-		.ExtendedRequest(ExtendedRequest{ requestName: reqName; requestValue: reqVal })
-	} else if opNode.rawTag == TAG_EXTENDED_RESPONSE {
-		let res = try DecodeLdapResult(doc, opNodeId)
-		let kids = doc.Children(opNodeId)
-		var respName: ?String = .None
-		var respVal: ?List[U8] = .None
-		var i: I64 = 3
-		for i < kids.Len() {
-			if let .Some(n) = doc.Node(kids[i]) {
-				if n.rawTag == 0x8Au8 {
-					respName = .Some(SliceBytesToStr(doc.Content(kids[i])))
-				} else if n.rawTag == 0x8Bu8 {
-					let owned = List[U8].WithCapacity(doc.Content(kids[i]).Len())
-					bytes.AppendSlice(owned, doc.Content(kids[i]))
-					respVal = .Some(owned)
-				}
-			}
-			i += 1
-		}
-		.ExtendedResponse(ExtendedResponse{ result: res; responseName: respName; responseValue: respVal })
-	} else {
-		return .Err(LdapError.New(.InvalidTag, "unsupported protocolOp tag: 0x${bytes.HexEncode([opNode.rawTag])}"))
-	}
-	.Ok(LdapMessage{ messageId: messageId; op: op })
-}
-
-/// Strictly decodes one RFC 4511 `LDAPMessage` with default anti-bomb limits.
-pub fun DecodeMessage(data: Slice[U8]) -> LdapMessage ! LdapError {
-	DecodeMessageWithLimits(data, LdapLimits.Default())
 }

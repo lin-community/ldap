@@ -14,7 +14,7 @@ Pure-Lin LDAPv3 client and Sans-IO RFC 4511/4515 codec reusing `asn1` and `tls`.
 
 ```toml
 [dependencies]
-"lin-community/ldap" = "0.1.2"
+"lin-community/ldap" = "0.1.4"
 ```
 
 Requires Lin `>=0.22.0`.
@@ -43,12 +43,12 @@ let wire = try EncodeMessage(LdapMessage{
 
 ## Benchmarks
 
-Measured on Apple Silicon (`aarch64-macos`) with `Lin 0.22.0-rc.1` (`lin bench . --samples 5 --time 200ms`):
+Measured on Apple Silicon (`aarch64-macos`) with `Lin 0.22.0` (`lin bench --opt speed --time 100ms --samples 3 .`):
 
-| Benchmark | `0.1.1` | `0.1.2` | Speedup | Alloc / Heap (`0.1.2`) |
+| Benchmark | `0.1.3` | `0.1.4` | Delta | Alloc / Heap (`0.1.4`) |
 |---|---|---|---|---|
-| `BenchLdapSearchEntryRoundTrip` | `16.8 us` (`7.1 KB / 119a`) | `7.3 us` | **2.30x** | `4.0 KB / 44a` (`2.7x` fewer allocs) |
-| `BenchParseRfc4515Filter` | `4.8 us` (`1.3 KB / 30a`) | `2.6 us` | **1.85x** | `946 B / 17a` (`1.8x` fewer allocs) |
+| `BenchLdapSearchEntryRoundTrip` | `8.4 us` (`2.9 KB / 43a`) | `6.0 us` | **-29.0%** | `2.3 KB / 25a` (`1.72x` fewer allocs) |
+| `BenchParseRfc4515Filter` | `2.9 us` (`950 B / 17a`) | `2.7 us` | **-5.6%** | `949 B / 17a` |
 
 ## License
 

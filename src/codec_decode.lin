@@ -1,0 +1,294 @@
+//! Sans-IO RFC 4511 LDAPv3 `LDAPMessage` BER decoder reusing `asn1.ParseDerWithLimits`.
+
+import asn1
+import bytes
+
+@Inline
+fun ChildAfter(doc: asn1.DerDoc, parentId: asn1.NodeId, skip: I64) -> asn1.NodeId {
+	var cur = doc.FirstChild(parentId)
+	var i: I64 = 0
+	for i < skip && cur != asn1.INVALID_NODE {
+		cur = doc.NextSibling(cur)
+		i += 1
+	}
+	cur
+}
+
+fun DecodeBindRequest(doc: asn1.DerDoc, opNodeId: asn1.NodeId) -> LdapOp ! LdapError {
+	let c0 = doc.FirstChild(opNodeId)
+	if c0 == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "BindRequest requires 3 fields"))
+	}
+	let c1 = doc.NextSibling(c0)
+	if c1 == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "BindRequest requires 3 fields"))
+	}
+	let c2 = doc.NextSibling(c1)
+	if c2 == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "BindRequest requires 3 fields"))
+	}
+	let version = try DecodeInt(doc, c0)
+	let name = try DecodeUtf8Octet(doc, c1)
+	let authNode = match doc.Node(c2) {
+		.Some(n) => n
+		.None => return .Err(LdapError.New(.InvalidMessage, "missing auth node"))
+	}
+	let auth: BindAuth = if authNode.rawTag == 0x80u8 {
+		.Simple(CopyOwnedSlice(doc.Content(c2)))
+	} else if authNode.rawTag == 0xA3u8 {
+		let s0 = doc.FirstChild(c2)
+		if s0 == asn1.INVALID_NODE {
+			return .Err(LdapError.New(.InvalidMessage, "SASL credentials require mechanism"))
+		}
+		let mech = try DecodeUtf8Octet(doc, s0)
+		let s1 = doc.NextSibling(s0)
+		let creds: List[U8] = if s1 != asn1.INVALID_NODE {
+			try DecodeRawOctet(doc, s1)
+		} else {
+			[]
+		}
+		.Sasl(mech, creds)
+	} else {
+		return .Err(LdapError.New(.InvalidTag, "unsupported BindRequest authentication tag"))
+	}
+	.Ok(.BindRequest(BindRequest{ version: version; name: name; auth: auth }))
+}
+
+fun DecodeBindResponse(doc: asn1.DerDoc, opNodeId: asn1.NodeId) -> LdapOp ! LdapError {
+	let res = try DecodeLdapResult(doc, opNodeId)
+	var serverCreds: ?List[U8] = .None
+	var cur = ChildAfter(doc, opNodeId, 3)
+	for cur != asn1.INVALID_NODE {
+		if let .Some(n) = doc.Node(cur) {
+			if n.rawTag == 0x87u8 {
+				serverCreds = .Some(CopyOwnedSlice(doc.Content(cur)))
+			}
+		}
+		cur = doc.NextSibling(cur)
+	}
+	.Ok(.BindResponse(BindResponse{ result: res; serverSaslCreds: serverCreds }))
+}
+
+fun DecodeSearchRequest(doc: asn1.DerDoc, opNodeId: asn1.NodeId, limits: LdapLimits) -> LdapOp ! LdapError {
+	if doc.ChildCount(opNodeId) < 8 {
+		return .Err(LdapError.New(.InvalidMessage, "SearchRequest requires 8 fields"))
+	}
+	let c0 = doc.FirstChild(opNodeId)
+	let c1 = doc.NextSibling(c0)
+	let c2 = doc.NextSibling(c1)
+	let c3 = doc.NextSibling(c2)
+	let c4 = doc.NextSibling(c3)
+	let c5 = doc.NextSibling(c4)
+	let c6 = doc.NextSibling(c5)
+	let c7 = doc.NextSibling(c6)
+	let baseObject = try DecodeUtf8Octet(doc, c0)
+	let scope = try SearchScope.FromCode(try DecodeEnum(doc, c1))
+	let deref = try DerefAliases.FromCode(try DecodeEnum(doc, c2))
+	let sizeLimit = try DecodeInt(doc, c3)
+	let timeLimit = try DecodeInt(doc, c4)
+	let typesOnly = try DecodeBool(doc, c5)
+	let filter = try DecodeFilterNode(doc, c6, 0, limits)
+	let attrCount = doc.ChildCount(c7)
+	if attrCount > limits.maxAttributes {
+		return .Err(LdapError.New(.LimitExceeded, "SearchRequest exceeds maxAttributes"))
+	}
+	let attrs = List[String].WithCapacity(attrCount)
+	var cur = doc.FirstChild(c7)
+	for cur != asn1.INVALID_NODE {
+		attrs.Push(try DecodeUtf8Octet(doc, cur))
+		cur = doc.NextSibling(cur)
+	}
+	.Ok(.SearchRequest(SearchRequest{
+		baseObject: baseObject
+		scope: scope
+		derefAliases: deref
+		sizeLimit: sizeLimit
+		timeLimit: timeLimit
+		typesOnly: typesOnly
+		filter: filter
+		attributes: attrs
+	}))
+}
+
+fun DecodeEntryFields(
+	doc: asn1.DerDoc,
+	opNodeId: asn1.NodeId,
+	limits: LdapLimits,
+	errMsg: String,
+) -> LdapEntry ! LdapError {
+	let dnId = doc.FirstChild(opNodeId)
+	if dnId == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, errMsg))
+	}
+	let attrsId = doc.NextSibling(dnId)
+	if attrsId == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, errMsg))
+	}
+	let dn = try DecodeUtf8Octet(doc, dnId)
+	let attrs = try DecodeAttributes(doc, attrsId, limits)
+	.Ok(LdapEntry{ dn: dn; attributes: attrs })
+}
+
+fun DecodeModifyRequest(doc: asn1.DerDoc, opNodeId: asn1.NodeId, limits: LdapLimits) -> LdapOp ! LdapError {
+	let objId = doc.FirstChild(opNodeId)
+	if objId == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "ModifyRequest requires object and changes"))
+	}
+	let changesSeqId = doc.NextSibling(objId)
+	if changesSeqId == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "ModifyRequest requires object and changes"))
+	}
+	let obj = try DecodeUtf8Octet(doc, objId)
+	let chCount = doc.ChildCount(changesSeqId)
+	if chCount > limits.maxAttributes {
+		return .Err(LdapError.New(.LimitExceeded, "ModifyRequest exceeds maxAttributes"))
+	}
+	let changes = List[LdapModification].WithCapacity(chCount)
+	var chId = doc.FirstChild(changesSeqId)
+	for chId != asn1.INVALID_NODE {
+		let opId = doc.FirstChild(chId)
+		if opId == asn1.INVALID_NODE {
+			return .Err(LdapError.New(.InvalidMessage, "modification requires op and attribute"))
+		}
+		let attrId = doc.NextSibling(opId)
+		if attrId == asn1.INVALID_NODE {
+			return .Err(LdapError.New(.InvalidMessage, "modification requires op and attribute"))
+		}
+		let mOp = try ModifyOpKind.FromCode(try DecodeEnum(doc, opId))
+		let attr = try DecodePartialAttribute(doc, attrId, limits)
+		changes.Push(LdapModification{ op: mOp; attr: attr })
+		chId = doc.NextSibling(chId)
+	}
+	.Ok(.ModifyRequest(ModifyRequest{ object: obj; changes: changes }))
+}
+
+fun DecodeCompareRequest(doc: asn1.DerDoc, opNodeId: asn1.NodeId) -> LdapOp ! LdapError {
+	let entryId = doc.FirstChild(opNodeId)
+	if entryId == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "CompareRequest requires entry and AVA"))
+	}
+	let avaId = doc.NextSibling(entryId)
+	if avaId == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "CompareRequest requires entry and AVA"))
+	}
+	let entry = try DecodeUtf8Octet(doc, entryId)
+	let attrId = doc.FirstChild(avaId)
+	if attrId == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "CompareRequest AVA requires 2 fields"))
+	}
+	let valId = doc.NextSibling(attrId)
+	if valId == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "CompareRequest AVA requires 2 fields"))
+	}
+	let attr = try DecodeUtf8Octet(doc, attrId)
+	let val = try DecodeRawOctet(doc, valId)
+	.Ok(.CompareRequest(CompareRequest{ entry: entry; attribute: attr; assertionValue: val }))
+}
+
+fun DecodeExtendedRequest(doc: asn1.DerDoc, opNodeId: asn1.NodeId) -> LdapOp ! LdapError {
+	let nameId = doc.FirstChild(opNodeId)
+	if nameId == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "ExtendedRequest requires requestName"))
+	}
+	let reqName = SliceBytesToStr(doc.Content(nameId))
+	let valId = doc.NextSibling(nameId)
+	let reqVal: ?List[U8] = if valId != asn1.INVALID_NODE {
+		.Some(CopyOwnedSlice(doc.Content(valId)))
+	} else {
+		.None
+	}
+	.Ok(.ExtendedRequest(ExtendedRequest{ requestName: reqName; requestValue: reqVal }))
+}
+
+fun DecodeExtendedResponse(doc: asn1.DerDoc, opNodeId: asn1.NodeId) -> LdapOp ! LdapError {
+	let res = try DecodeLdapResult(doc, opNodeId)
+	var respName: ?String = .None
+	var respVal: ?List[U8] = .None
+	var cur = ChildAfter(doc, opNodeId, 3)
+	for cur != asn1.INVALID_NODE {
+		if let .Some(n) = doc.Node(cur) {
+			if n.rawTag == 0x8Au8 {
+				respName = .Some(SliceBytesToStr(doc.Content(cur)))
+			} else if n.rawTag == 0x8Bu8 {
+				respVal = .Some(CopyOwnedSlice(doc.Content(cur)))
+			}
+		}
+		cur = doc.NextSibling(cur)
+	}
+	.Ok(.ExtendedResponse(ExtendedResponse{ result: res; responseName: respName; responseValue: respVal }))
+}
+
+/// Strictly decodes one RFC 4511 `LDAPMessage` using `asn1.ParseDerWithLimits` and `limits`.
+pub fun DecodeMessageWithLimits(data: Slice[U8], limits: LdapLimits) -> LdapMessage ! LdapError {
+	try limits.Validate()
+	let asnLimits = asn1.Asn1Limits{
+		maxBytes: limits.maxMessageBytes
+		maxDepth: limits.maxDepth
+		maxNodes: limits.maxNodes
+	}
+	let doc = match asn1.ParseDerWithLimits(data, asnLimits) {
+		.Ok(d) => d
+		.Err(e) => {
+			let kind: LdapErrorKind = match e.kind {
+				.LimitExceeded => .LimitExceeded
+				_ => .InvalidMessage
+			}
+			return .Err(LdapError.New(kind, e.ToString()))
+		}
+	}
+	let root = doc.Root()
+	if !doc.IsSequence(root) {
+		return .Err(LdapError.New(.InvalidTag, "LDAPMessage must be SEQUENCE"))
+	}
+	let msgIdNode = doc.FirstChild(root)
+	if msgIdNode == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "LDAPMessage requires messageID and protocolOp"))
+	}
+	let opNodeId = doc.NextSibling(msgIdNode)
+	if opNodeId == asn1.INVALID_NODE {
+		return .Err(LdapError.New(.InvalidMessage, "LDAPMessage requires messageID and protocolOp"))
+	}
+	let messageId = try DecodeInt(doc, msgIdNode)
+	let opTag = doc.nodes[opNodeId as I64].rawTag
+	let op: LdapOp = if opTag == TAG_SEARCH_RESULT_ENTRY {
+		.SearchResultEntry(try DecodeEntryFields(doc, opNodeId, limits, "SearchResultEntry requires dn and attributes"))
+	} else if opTag == TAG_SEARCH_RESULT_DONE {
+		.SearchResultDone(try DecodeLdapResult(doc, opNodeId))
+	} else if opTag == TAG_SEARCH_REQUEST {
+		try DecodeSearchRequest(doc, opNodeId, limits)
+	} else if opTag == TAG_BIND_REQUEST {
+		try DecodeBindRequest(doc, opNodeId)
+	} else if opTag == TAG_BIND_RESPONSE {
+		try DecodeBindResponse(doc, opNodeId)
+	} else if opTag == TAG_UNBIND_REQUEST {
+		.UnbindRequest
+	} else if opTag == TAG_MODIFY_REQUEST {
+		try DecodeModifyRequest(doc, opNodeId, limits)
+	} else if opTag == TAG_MODIFY_RESPONSE {
+		.ModifyResponse(try DecodeLdapResult(doc, opNodeId))
+	} else if opTag == TAG_ADD_REQUEST {
+		.AddRequest(try DecodeEntryFields(doc, opNodeId, limits, "AddRequest requires dn and attributes"))
+	} else if opTag == TAG_ADD_RESPONSE {
+		.AddResponse(try DecodeLdapResult(doc, opNodeId))
+	} else if opTag == TAG_DEL_REQUEST {
+		.DeleteRequest(SliceBytesToStr(doc.Content(opNodeId)))
+	} else if opTag == TAG_DEL_RESPONSE {
+		.DeleteResponse(try DecodeLdapResult(doc, opNodeId))
+	} else if opTag == TAG_COMPARE_REQUEST {
+		try DecodeCompareRequest(doc, opNodeId)
+	} else if opTag == TAG_COMPARE_RESPONSE {
+		.CompareResponse(try DecodeLdapResult(doc, opNodeId))
+	} else if opTag == TAG_EXTENDED_REQUEST {
+		try DecodeExtendedRequest(doc, opNodeId)
+	} else if opTag == TAG_EXTENDED_RESPONSE {
+		try DecodeExtendedResponse(doc, opNodeId)
+	} else {
+		return .Err(LdapError.New(.InvalidTag, "unsupported protocolOp tag: 0x${bytes.HexEncode([opTag])}"))
+	}
+	.Ok(LdapMessage{ messageId: messageId; op: op })
+}
+
+/// Strictly decodes one RFC 4511 `LDAPMessage` with default anti-bomb limits.
+pub fun DecodeMessage(data: Slice[U8]) -> LdapMessage ! LdapError {
+	DecodeMessageWithLimits(data, LdapLimits.Default())
+}

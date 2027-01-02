@@ -1,0 +1,229 @@
+//! RFC 4511 LDAP Search Filter BER encoder and decoder.
+
+import asn1
+import bytes
+
+fun FilterListBerSize(items: List[LdapFilter], depth: I64, maxDepth: I64) -> I64 ! LdapError {
+	let s = items.AsSlice()
+	var bodyLen: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		bodyLen += try FilterBerSize(s[i], depth + 1, maxDepth)
+		i += 1
+	}
+	.Ok(bodyLen)
+}
+
+fun SubstringsPartsSize(sub: SubstringFilter) -> I64 {
+	var partsLen: I64 = 0
+	match sub.initial {
+		.Some(v) => {
+			partsLen += BerTlvSize(v.Len())
+		}
+		.None => {}
+	}
+	let any = sub.any.AsSlice()
+	var i: I64 = 0
+	for i < any.Len() {
+		partsLen += BerTlvSize(any[i].Len())
+		i += 1
+	}
+	match sub.finalVal {
+		.Some(v) => {
+			partsLen += BerTlvSize(v.Len())
+		}
+		.None => {}
+	}
+	partsLen
+}
+
+fun FilterBerSize(f: LdapFilter, depth: I64, maxDepth: I64) -> I64 ! LdapError {
+	if depth > maxDepth {
+		return .Err(LdapError.New(.LimitExceeded, "filter nesting exceeds maxFilterDepth"))
+	}
+	match f {
+		.And(items) => .Ok(BerTlvSize(try FilterListBerSize(items, depth, maxDepth)))
+		.Or(items) => .Ok(BerTlvSize(try FilterListBerSize(items, depth, maxDepth)))
+		.Not(items) => {
+			if items.Len() != 1 {
+				return .Err(LdapError.New(.InvalidFilter, "NOT filter must wrap one child"))
+			}
+			.Ok(BerTlvSize(try FilterBerSize(items[0], depth + 1, maxDepth)))
+		}
+		.Equality(attr, val) => .Ok(BerTlvSize(BerTlvSize(attr.Len()) + BerTlvSize(val.Len())))
+		.Substrings(sub) => {
+			let partsLen = SubstringsPartsSize(sub)
+			.Ok(BerTlvSize(BerTlvSize(sub.attribute.Len()) + BerTlvSize(partsLen)))
+		}
+		.GreaterOrEqual(attr, val) => .Ok(BerTlvSize(BerTlvSize(attr.Len()) + BerTlvSize(val.Len())))
+		.LessOrEqual(attr, val) => .Ok(BerTlvSize(BerTlvSize(attr.Len()) + BerTlvSize(val.Len())))
+		.Present(attr) => .Ok(BerTlvSize(attr.Len()))
+		.ApproxMatch(attr, val) => .Ok(BerTlvSize(BerTlvSize(attr.Len()) + BerTlvSize(val.Len())))
+	}
+}
+
+fun AppendAvaBer(out: List[U8], tag: U8, attr: String, val: List[U8]) {
+	let bodyLen = BerTlvSize(attr.Len()) + BerTlvSize(val.Len())
+	AppendBerHeader(out, tag, bodyLen)
+	AppendBerOctetSlice(out, attr.Bytes())
+	AppendBerOctetSlice(out, val.AsSlice())
+}
+
+fun AppendFilterBer(out: List[U8], f: LdapFilter, depth: I64, maxDepth: I64) -> Unit ! LdapError {
+	if depth > maxDepth {
+		return .Err(LdapError.New(.LimitExceeded, "filter nesting exceeds maxFilterDepth"))
+	}
+	match f {
+		.And(items) => {
+			let bodyLen = try FilterListBerSize(items, depth, maxDepth)
+			AppendBerHeader(out, 0xA0u8, bodyLen)
+			let s = items.AsSlice()
+			var i: I64 = 0
+			for i < s.Len() {
+				try AppendFilterBer(out, s[i], depth + 1, maxDepth)
+				i += 1
+			}
+		}
+		.Or(items) => {
+			let bodyLen = try FilterListBerSize(items, depth, maxDepth)
+			AppendBerHeader(out, 0xA1u8, bodyLen)
+			let s = items.AsSlice()
+			var i: I64 = 0
+			for i < s.Len() {
+				try AppendFilterBer(out, s[i], depth + 1, maxDepth)
+				i += 1
+			}
+		}
+		.Not(items) => {
+			if items.Len() != 1 {
+				return .Err(LdapError.New(.InvalidFilter, "NOT filter must wrap one child"))
+			}
+			let innerLen = try FilterBerSize(items[0], depth + 1, maxDepth)
+			AppendBerHeader(out, 0xA2u8, innerLen)
+			try AppendFilterBer(out, items[0], depth + 1, maxDepth)
+		}
+		.Equality(attr, val) => AppendAvaBer(out, 0xA3u8, attr, val)
+		.Substrings(sub) => {
+			let partsLen = SubstringsPartsSize(sub)
+			let bodyLen = BerTlvSize(sub.attribute.Len()) + BerTlvSize(partsLen)
+			AppendBerHeader(out, 0xA4u8, bodyLen)
+			AppendBerOctetSlice(out, sub.attribute.Bytes())
+			AppendBerHeader(out, 0x30u8, partsLen)
+			match sub.initial {
+				.Some(v) => AppendBerTlvSlice(out, 0x80u8, v.AsSlice())
+				.None => {}
+			}
+			let any = sub.any.AsSlice()
+			var i: I64 = 0
+			for i < any.Len() {
+				AppendBerTlvSlice(out, 0x81u8, any[i].AsSlice())
+				i += 1
+			}
+			match sub.finalVal {
+				.Some(v) => AppendBerTlvSlice(out, 0x82u8, v.AsSlice())
+				.None => {}
+			}
+		}
+		.GreaterOrEqual(attr, val) => AppendAvaBer(out, 0xA5u8, attr, val)
+		.LessOrEqual(attr, val) => AppendAvaBer(out, 0xA6u8, attr, val)
+		.Present(attr) => AppendBerTlvSlice(out, 0x87u8, attr.Bytes())
+		.ApproxMatch(attr, val) => AppendAvaBer(out, 0xA8u8, attr, val)
+	}
+	.Ok(.())
+}
+
+/// Encodes an RFC 4511 `Filter` TLV directly into a single exact-sized BER buffer.
+pub fun EncodeFilterBer(f: LdapFilter, depth: I64, maxDepth: I64) -> List[U8] ! LdapError {
+	let totalLen = try FilterBerSize(f, depth, maxDepth)
+	let out = List[U8].WithCapacity(totalLen)
+	try AppendFilterBer(out, f, depth, maxDepth)
+	.Ok(out)
+}
+
+fun DecodeFilterNode(doc: asn1.DerDoc, nodeId: asn1.NodeId, depth: I64, limits: LdapLimits) -> LdapFilter ! LdapError {
+	if depth > limits.maxFilterDepth {
+		return .Err(LdapError.New(.LimitExceeded, "BER filter exceeds maxFilterDepth"))
+	}
+	let node = match doc.Node(nodeId) {
+		.Some(n) => n
+		.None => return .Err(LdapError.New(.InvalidMessage, "missing filter node"))
+	}
+	let tag = node.rawTag
+	if tag == 0xA0u8 || tag == 0xA1u8 {
+		let count = doc.ChildCount(nodeId)
+		let list = List[LdapFilter].WithCapacity(count)
+		var childId = doc.FirstChild(nodeId)
+		for childId != asn1.INVALID_NODE {
+			list.Push(try DecodeFilterNode(doc, childId, depth + 1, limits))
+			childId = doc.NextSibling(childId)
+		}
+		return if tag == 0xA0u8 {
+			.Ok(.And(list))
+		} else {
+			.Ok(.Or(list))
+		}
+	}
+	if tag == 0xA2u8 {
+		if doc.ChildCount(nodeId) != 1 {
+			return .Err(LdapError.New(.InvalidFilter, "NOT filter must have 1 child"))
+		}
+		let child = try DecodeFilterNode(doc, doc.FirstChild(nodeId), depth + 1, limits)
+		return .Ok(.Not([child]))
+	}
+	if tag == 0xA3u8 || tag == 0xA5u8 || tag == 0xA6u8 || tag == 0xA8u8 {
+		if doc.ChildCount(nodeId) != 2 {
+			return .Err(LdapError.New(.InvalidFilter, "AVA filter requires 2 children"))
+		}
+		let c0 = doc.FirstChild(nodeId)
+		let c1 = doc.NextSibling(c0)
+		let attr = try DecodeUtf8Octet(doc, c0)
+		let val = try DecodeRawOctet(doc, c1)
+		if tag == 0xA3u8 {
+			return .Ok(.Equality(attr, val))
+		} else if tag == 0xA5u8 {
+			return .Ok(.GreaterOrEqual(attr, val))
+		} else if tag == 0xA6u8 {
+			return .Ok(.LessOrEqual(attr, val))
+		}
+		return .Ok(.ApproxMatch(attr, val))
+	}
+	if tag == 0xA4u8 {
+		if doc.ChildCount(nodeId) != 2 {
+			return .Err(LdapError.New(.InvalidFilter, "substring filter requires 2 children"))
+		}
+		let attrId = doc.FirstChild(nodeId)
+		let seqId = doc.NextSibling(attrId)
+		let attr = try DecodeUtf8Octet(doc, attrId)
+		var initial: ?List[U8] = .None
+		var finalVal: ?List[U8] = .None
+		let any: List[List[U8]] = []
+		var subId = doc.FirstChild(seqId)
+		for subId != asn1.INVALID_NODE {
+			let sn = match doc.Node(subId) {
+				.Some(n) => n
+				.None => return .Err(LdapError.New(.InvalidFilter, "missing substring part"))
+			}
+			let owned = CopyOwnedSlice(doc.Content(subId))
+			if sn.rawTag == 0x80u8 {
+				initial = .Some(owned)
+			} else if sn.rawTag == 0x81u8 {
+				any.Push(owned)
+			} else if sn.rawTag == 0x82u8 {
+				finalVal = .Some(owned)
+			} else {
+				return .Err(LdapError.New(.InvalidTag, "invalid substring component tag"))
+			}
+			subId = doc.NextSibling(subId)
+		}
+		return .Ok(.Substrings(SubstringFilter{
+			attribute: attr
+			initial: initial
+			any: any
+			finalVal: finalVal
+		}))
+	}
+	if tag == 0x87u8 {
+		return .Ok(.Present(SliceBytesToStr(doc.Content(nodeId))))
+	}
+	.Err(LdapError.New(.InvalidTag, "unsupported filter tag: 0x${bytes.HexEncode([tag])}"))
+}
